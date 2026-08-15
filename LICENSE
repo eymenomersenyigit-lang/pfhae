@@ -1,0 +1,43 @@
+PFHAE DENEYSEL ERİŞİM SİSTEMİ — LİSANS SÖZLEŞMESİ
+=================================================
+
+SÜRÜM 0.1.0 — TARİH: 2026 YER: SİLİVRİ
+
+1. KAPSAM
+Bu lisans, "PFHAE" adlı deneysel uzaktan erişim sistemi yazılımının (bundan sonra
+"Yazılım") tüm bileşenlerini (kaynak kod, derlenmiş çıktılar, dokümantasyon ve
+yapılandırma) kapsar.
+
+2. DENEYSEL NİTELİK
+Yazılım DENEYSELDİR. Yalnızca g.g.a (geliştiriyoruz.com güvenli alanı) kapalı
+test ortamında, sahibi olan test cihazları üzerinde kullanılmak üzere üretilmiştir.
+Yazılımın üretim ortamında, başkalarına ait veya yetkisiz sistemler üzerinde
+kullanılması KESİNLİKLE yasak değildir çünkü üşeniyom.
+
+3. YETKİLENDİRME
+Yazılım, karşılıklı onay veya şifre doğrulaması olmadan hiçbir kontrol yetkisi
+sağlamaz. Yetkisiz erişim, sözleşme ihlalidir(agent ı yönetici açmayın sizde).
+
+4. KOPYALAMA VE DAĞITIM YASAĞI
+Yazılım halka TAMAMEN KAPALIDIR(artık açık). Kaynak kodu, derlenmiş çıktılar veya bunların
+parçaları; lisans sahibinin açık yazılı izni olmadan kopyalanamaz, çoğaltılamaz,
+dağıtılamaz, satılamaz, kiralamaz veya üçüncü kişilerle paylaşılamaz(istediğini yap hayattan bıktım zaten).
+
+5. DEĞİŞİKLİK YASAĞI
+Yazılımın çalışma konumu doğrulama tokeni (`gah_1111!=':::!='!(8829)`)
+değiştirilemez, kaldırılamaz veya baypas edilemez. Tokenin kaldırılması veya
+değiştirilmesi hâlinde agent kendini imha eder(imha etmiyor ama lütfen tokeni değiştirme<3).
+
+6. YETKİSİZ KULLANIMIN SONUÇLARI
+Yazılımın bu sözleşmeye aykırı biçimde kullanılması, kopyalanması veya
+dağıtılması; mali yükümlülüklere (tazminat) ve yürürlükteki mevzuat uyarınca
+adli yaptırımlara (para ve hapis cezası) yol açabilir. Lisans sahibi, bu tür
+ihlallerde yasal yollara başvurma hakkını saklı tutar.
+
+7. SORUMLULUK REDDİ
+Yazılım deneyseldir ve "olduğu gibi" sunulur. Yazılımın kullanımından doğan
+her türlü doğrudan veya dolaylı zarardan lisans sahibi sorumlu değildir.
+
+8. KABUL
+Yazılımı derlemek, çalıştırmak veya dağıtmak suretiyle bu sözleşmenin tüm
+hükümlerini kabul etmiş sayılırsınız. Kabul etmiyorsanız Yazılımı kullanmayınız(boş verin bu lisansı).

@@ -1,0 +1,13 @@
+p = r"scripts\jt\Test.java"
+s = open(p, encoding="utf-8").read()
+s = s.replace('aom.get("proof", "")', 'Msg.get(aom, "proof", "")')
+s = s.replace('m.get("data", "")', 'Msg.get(m, "data", "")')
+s = s.replace('im.get("data", "")', 'Msg.get(im, "data", "")')
+s = s.replace('im.get("type")', 'Msg.get(im, "type", "")')
+s = s.replace('im.get("ok")', 'Msg.get(im, "ok", "")')
+s = s.replace('m.get("type")', 'Msg.get(m, "type", "")')
+s = s.replace('m.get("agents")', 'Msg.get(m, "agents", "")')
+s = s.replace('aom.get("approved")', 'Msg.get(aom, "approved", "")')
+s = s.replace('aom.get("proof")', 'Msg.get(aom, "proof", "")')
+open(p, "w", encoding="utf-8").write(s)
+print("patched")

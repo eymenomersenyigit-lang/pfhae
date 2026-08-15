@@ -1,0 +1,15 @@
+# PFHAE cloudflared örnek yapılandırması (Faz 1)
+# Adımlar:
+#   1. cloudflared.exe indir: https://github.com/cloudflare/cloudflared/releases
+#   2. Yerel sunucuyu başlat:  python server\server.py
+#   3. Tüneli aç:             cloudflared tunnel --url http://localhost:9001
+#   4. Çıkan wss://....trycloudflare.com/ws adresini config\settings.json
+#      içindeki "domain" alanına yaz.
+
+# Aşağıdaki blok cloudflared --config kullanımı içindir (opsiyonel).
+tunnel: <YOUR_TUNNEL_ID_OR_EMPTY>
+credentials-file: C:/path/to/credentials.json
+ingress:
+  - hostname: pfhae.example.com
+    service: http://localhost:9001
+  - service: http_status:404

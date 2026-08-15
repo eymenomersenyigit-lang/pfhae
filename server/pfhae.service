@@ -1,0 +1,18 @@
+[Unit]
+Description=PFHAE WS relay server (plain ws, no TLS)
+After=network.target
+
+[Service]
+Type=simple
+# Sunucu klasörü burada. farklıysa güncelle.
+WorkingDirectory=/home/eosserver/server
+Environment=PFHAE_TLS=0
+Environment=PFHAE_PORT=5539
+# node yolunu 'which node' ile teyit et (nvm ile kurulduysa /home/eosserver/.nvm/... olur)
+ExecStart=/usr/bin/node server.mjs
+Restart=always
+RestartSec=3
+User=eosserver
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,20 @@
+[server] PFHAE WSS (Node) royle: wss://0.0.0.0:5539/ws
+[server] panel baglandi: P-EXE-S (1 oturum)
+[dbg] approval_request from=panel to=agent hasTarget=false agentNull=true panelNull=false
+[server] agent baglandi: T-EXE-S (2 oturum)
+[dbg] approval_request from=panel to=agent hasTarget=false agentNull=false panelNull=false
+[dbg] approval_response from=agent to=panel hasTarget=false agentNull=false panelNull=false
+[dbg] cmd from=panel to=agent hasTarget=false agentNull=false panelNull=false
+[dbg] cmd_result from=agent to=panel hasTarget=false agentNull=false panelNull=false
+[dbg] live_start from=panel to=agent hasTarget=false agentNull=false panelNull=false
+[dbg] screen_stream from=agent to=panel hasTarget=false agentNull=false panelNull=false
+[dbg] screen_stream from=agent to=panel hasTarget=false agentNull=false panelNull=false
+[dbg] screen_stream from=agent to=panel hasTarget=false agentNull=false panelNull=false
+[dbg] screen_stream from=agent to=panel hasTarget=false agentNull=false panelNull=false
+[dbg] screen_stream from=agent to=panel hasTarget=false agentNull=false panelNull=false
+[dbg] screen_stream from=agent to=panel hasTarget=false agentNull=false panelNull=false
+[dbg] screen_stream from=agent to=panel hasTarget=false agentNull=false panelNull=false
+[dbg] screen_stream from=agent to=panel hasTarget=false agentNull=false panelNull=false
+[dbg] live_stop from=panel to=agent hasTarget=false agentNull=false panelNull=false
+[server] oturum kapandi: P-EXE-S
+[server] oturum kapandi: T-EXE-S

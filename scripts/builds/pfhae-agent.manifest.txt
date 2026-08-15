@@ -1,0 +1,9 @@
+pfhae-agent manifest
+app=pfhae-agent
+built=2026-08-10T18:28:59.785869400Z
+ws=ws://webwss.gelistiriyoruz.com/ws
+secret_scan=TEMIZ
+exe_size=46712832
+jar_size=59660
+sha256_jar=b91133ce1b113b26cdc384893ea6fdfb265125d9aa54203e7ad9c2f64a50d40a
+sha256_exe=6588a37f3aeceed79aa8702143295b9bc39e958cb18cf1893b2e619b40e4133c

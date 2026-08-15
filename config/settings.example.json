@@ -1,0 +1,10 @@
+{
+  "host": "0.0.0.0",
+  "port": 5539,
+  "path": "/ws",
+  "token": "gah_1111!=':::!='!(8829)",
+  "cache_dir": "server/cache",
+  "relay": true,
+  "server": "node",
+  "cloudflared": false
+}

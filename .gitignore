@@ -1,0 +1,31 @@
+# Build artifacts
+*/out/
+*/dist/
+*/exe/
+*.class
+*.jar
+
+# Runtime sandbox / downloads
+agent/sandbox/
+panel/downloads/
+
+# Test logs
+scripts/_*.log
+
+# Server runtime
+server/cache/*
+!server/cache/.gitkeep
+server/*.log
+server/node_modules/
+server/package-lock.json
+
+# Local config with real endpoints
+config/settings.json
+
+# OS / IDE
+Thumbs.db
+.DS_Store
+.idea/
+.vscode/
+*.iml
+__pycache__/

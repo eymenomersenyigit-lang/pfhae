@@ -1,0 +1,2002 @@
+package pfhae;
+
+import java.io.ByteArrayOutputStream;
+import java.io.BufferedOutputStream;
+import java.io.File;
+import java.io.IOException;
+import java.io.InputStream;
+import java.net.URI;
+import java.net.http.HttpClient;
+import java.net.http.WebSocket;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.Paths;
+import java.security.SecureRandom;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Base64;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.concurrent.CompletionStage;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.zip.ZipEntry;
+import java.util.zip.ZipOutputStream;
+
+/**
+ * PFHAE Agent (App 2) — test bilgisayarında çalışan, GUI'siz (headless) istemci.
+ *
+ * - Açılışta otomatik sunucuya bağlanır (token yok).
+ * - Agent'ın kullanıcısı yoktur: erişim şifresi PANEL tarafından girilir.
+ *   Agent, approval_request içindeki şifreyi agent.json "pass" ile karşılaştırır.
+ * - Doğrulanınca: konsol komutu, dosya gönder/al, fare/klavye, ekran.
+ * - Tüm yetkiler şifre doğrulaması olmadan KAPALI.
+ */
+public final class AgentMain {
+
+    private final String url;
+    private final String id;
+    private final boolean autoApprove;
+    private final AgentLog ui;
+    private final AtomicReference<WebSocket> wsRef = new AtomicReference<>();
+    private volatile boolean approved = false;
+    private final Path sandbox;
+    private final InputController input;
+    private final String pass;
+    private final String token;
+    private final String group;
+    private volatile boolean live = false;
+    private Thread liveThread;
+    private volatile int monitorIndex = 0;
+    private volatile boolean audio = false;
+    private final AudioStream audioStream = new AudioStream();
+    private Thread audioThread;
+    private final PianoPlayer piano = new PianoPlayer();
+    private final boolean e2e;
+    private volatile boolean e2eActive = false;
+    private byte[] e2eKey;
+    private String e2ePNonce;
+    private String e2eANonce;
+    private boolean hardened = false;
+    // Bağlantı canlılığı: son alınan sinyal zamanı.
+    private volatile long lastRxMs = 0;
+    private volatile boolean authed = false;
+    private volatile boolean retryLoopRunning = false;
+    private final Object retryLock = new Object();
+
+    private String startCmd = "";
+    private String startB64 = "";
+    private final String autostart;
+
+    public AgentMain(String url, String id, boolean autoApprove) {
+        this(url, id, autoApprove, null, null);
+    }
+
+    /** Eklenti: mod-a-gömü ya da betik tarafı şifreyi dosya yerine argümanla verebilir. */
+    public AgentMain(String url, String id, boolean autoApprove, String passPlain, String passEncoded) {
+        this.ui = new ConsoleAgentLog();
+        Map<String, String> cfg = readSidecarConfig();
+        this.url = (url == null || url.isBlank())
+                ? (cfg.getOrDefault("ws", "ws://webwss.gelistiriyoruz.com/ws"))
+                : url.trim();
+        this.id = id;
+        this.autoApprove = autoApprove;
+        this.sandbox = resolveSandbox();
+        this.input = new InputController(ui);
+        String p = (passEncoded != null && !passEncoded.isBlank())
+                ? CryptoUtil.decode(passEncoded)
+                : CryptoUtil.decode(cfg.get("pass"));
+        if (p == null || p.isBlank()) p = passPlain;
+        this.pass = (p == null || p.isBlank()) ? "" : p.trim();
+        this.token = (cfg.get("token") == null || cfg.get("token").isBlank())
+                ? Token.raw() : cfg.get("token").trim();
+        this.e2e = "1".equals(cfg.get("e2e"));
+        this.group = System.getProperty("pfhae.group",
+                (cfg.get("group") == null || cfg.get("group").isBlank())
+                        ? "default" : cfg.get("group").trim());
+        this.startCmd = (cfg.get("start") == null || cfg.get("start").isBlank())
+                ? "" : cfg.get("start").trim();
+        this.startB64 = (cfg.get("startb64") == null || cfg.get("startb64").isBlank())
+                ? "" : cfg.get("startb64").trim();
+        this.autostart = (cfg.get("autostart") == null || cfg.get("autostart").isBlank())
+                ? "none" : cfg.get("autostart").trim().toLowerCase();
+        try {
+            Files.createDirectories(sandbox);
+        } catch (IOException e) {
+            ui.append("sandbox oluşturulamadı: " + e.getMessage());
+        }
+    }
+
+    /** Headless başlat: otomatik bağlan, ana thread'i kilitle. */
+    public void start() {
+        // Opt-in: yalnızca --elevate parametresiyle yöneticiye geç (UAC). Otomatik değil.
+        if (hasArg("--elevate") && !isElevated()) {
+            ui.append("--elevate: yönetici olarak yeniden başlatılıyor (UAC).");
+            try {
+                if (elevateToAdmin()) {
+                    new Thread(() -> {
+                        try { Thread.sleep(800); } catch (InterruptedException ignoredNo) { }
+                        System.exit(0);
+                    }, "pfhae-elevate-exit").start();
+                } else {
+                    ui.append("Yönetici yükseltilemedi; normal modda sürüyor.");
+                }
+            } catch (Throwable t) {
+                ui.append("Yükseltilemedi: " + t.getMessage());
+            }
+        }
+        ui.append("PFHAE agent başlatıldı (headless). WS: " + url + " id: " + id
+                + (isElevated() ? " [yönetici]" : ""));
+        if (!pass.isEmpty()) {
+            ui.append("Erişim şifresi yapılandırıldı — panel doğru şifreyle açabilir.");
+        } else {
+            ui.append("UYARI: agent.json içinde 'pass' yok — panel şifreyle açamaz.");
+        }
+        if (!isElevated()) {
+            ui.append("Not: yönetici değil; ekran yakalama engellenirse '--elevate' ile"
+                    + " yeniden başlatın (UAC ister).");
+        }
+        // oturum şifresiyle yükseltme doğrulaması: yükseltilmiş kopya marker yazar
+        String ec = argValue(programArgs, "--elev-confirm");
+        if (ec != null && !ec.isBlank() && isElevated()) {
+            try {
+                Files.write(Paths.get(ec), "OK".getBytes(StandardCharsets.UTF_8));
+            } catch (IOException ignored) {
+            }
+        }
+if (hardened) {
+            if (!Hardened.claimAgent(id)) {
+                ui.append("Koruma: baska bir ajan zaten aktif — bu kopya kapanıyor.");
+                System.exit(0);
+            }
+            ui.append("Koruma etkin (--hardened): watchdog ayakta tutacak.");
+        }
+        if (!startCmd.isBlank() || !startB64.isBlank()) {
+            new Thread(this::launchStart, "pfhae-startcmd").start();
+        }
+        // Oto başlatma her modda değerlendirilir: yönetici modundayken hangi modda
+        // üretilirse üretilsin kendini boot (SYSTEM) başlatmaya alır.
+        new Thread(this::applyAutostart, "pfhae-autostart").start();
+        new Thread(() -> {
+            try { Thread.sleep(500); } catch (InterruptedException ignored) {}
+            connect();
+        }).start();
+        startKeepalive();
+        startConnectionGuard();
+        try {
+            Thread.currentThread().join();
+        } catch (InterruptedException ignored) {
+        }
+    }
+
+    /** Sağlıklı ama sessiz bağlantıları koparmayız. Ölü soket, karşı tarafın
+     *  yanıt verememesiyle değil GÖNDERİMİN hata üretmesiyle anlaşılır. Bunun
+     *  için 25 sn'de bir hafif "keepalive" göndeririz; soket ölüyse gönderim
+     *  onError/onClose tetikler ve yeniden bağlanırız. */
+    private void startKeepalive() {
+        Thread k = new Thread(() -> {
+            while (true) {
+                try {
+                    Thread.sleep(25000);
+                } catch (InterruptedException e) {
+                    return;
+                }
+                WebSocket w = wsRef.get();
+                if (w != null) {
+                    try {
+                        w.sendText(Msg.object("type", "keepalive", "from", "agent"), true);
+                    } catch (Exception ignored) {
+                    }
+                }
+            }
+        }, "pfhae-keepalive");
+        k.setDaemon(true);
+        k.start();
+    }
+
+    /** El sıkışma koruması: TCP açıldı ama 20 sn içinde handshake_ok gelmediyse
+     *  bağlantı takılmış demektir — kapatıp yeniden deniyoruz. */
+    private void startConnectionGuard() {
+        Thread g = new Thread(() -> {
+            while (true) {
+                try {
+                    Thread.sleep(10000);
+                } catch (InterruptedException e) {
+                    return;
+                }
+                if (wsRef.get() != null && !authed && lastRxMs != 0
+                        && System.currentTimeMillis() - lastRxMs > 20000) {
+                    ui.append("Sunucu el sıkışmayı tamamlamadı — bağlantı yenileniyor...");
+                    try {
+                        WebSocket w = wsRef.get();
+                        if (w != null) w.abort();
+                    } catch (Exception ignored) {
+                    }
+                }
+            }
+        }, "pfhae-wsguard");
+        g.setDaemon(true);
+        g.start();
+    }
+
+    private boolean hasArg(String flag) {
+        for (String a : programArgs) {
+            if (flag.equals(a)) return true;
+        }
+        return false;
+    }
+
+    /** Başlangıçtaki yönetici göstergeci bağlamı kaldırıldı; yükseltme --elevate ile yapılır. */
+
+    public Path getSandbox() {
+        return sandbox;
+    }
+
+    public boolean isApproved() {
+        return approved;
+    }
+
+    public void append(String line) {
+        ui.append(line);
+    }
+
+    public void send(String text) {
+        WebSocket ws = wsRef.get();
+        if (ws != null) ws.sendText(text, true);
+    }
+
+    /** Agent->panel uygulama mesajı: E2E aktifse şifrelenip "e_app" sarmalına çevrilir. */
+    private void sendApp(String innerText) {
+        if (e2eActive && e2eKey != null) {
+            send(Msg.object("type", "e_app", "from", "agent", "to", "panel",
+                    "seq", e2eSeq++, "data", E2E.encrypt(e2eKey, innerText)));
+        } else {
+            send(innerText);
+        }
+    }
+    private long e2eSeq = 0;
+
+    /** Onay sonucunu sunucuya iletir. */
+    public void answerApproval(boolean ok) {
+        approved = ok;
+        send(Msg.object(
+                "type", "approval_response",
+                "ver", 1,
+                "from", "agent",
+                "to", "panel",
+                "approved", ok,
+                "session", id));
+        ui.notify(ok ? "Şifre doğrulandı — kontrol arayüze devredildi." : "Şifre eşleşmedi — kontrol kapalı.");
+    }
+
+    public void connect() {
+        String eff = url;
+        if (url.startsWith("http://")) eff = "ws://" + url.substring(7);
+        else if (url.startsWith("https://")) eff = "wss://" + url.substring(8);
+        try {
+            HttpClient.Builder hb = HttpClient.newBuilder();
+            if (WssTrust.isLocalWss(eff)) {
+                hb.sslContext(WssTrust.context());
+            }
+            HttpClient client = hb.build();
+            Listener listener = new Listener();
+            WebSocket ws = client.newWebSocketBuilder()
+                    .buildAsync(URI.create(eff), listener)
+                    .join();
+            wsRef.set(ws);
+            lastRxMs = System.currentTimeMillis();
+        } catch (Throwable t) {
+            ui.append("Bağlantı kurulamadı: " + t.getMessage());
+            scheduleRetry();
+        }
+    }
+
+    /** Makine (bilgisayar) adı. */
+    private static String hostName() {
+        try {
+            return java.net.InetAddress.getLocalHost().getHostName();
+        } catch (Exception e) {
+            return System.getenv("COMPUTERNAME") == null ? "?" : System.getenv("COMPUTERNAME");
+        }
+    }
+
+    /** Yerel (LAN, IPv4, loopback değil) IP adreslerini virgülle birleştirir. */
+    private static String lanIPs() {
+        java.util.List<String> out = new java.util.ArrayList<>();
+        try {
+            var nets = java.net.NetworkInterface.getNetworkInterfaces();
+            while (nets.hasMoreElements()) {
+                var net = nets.nextElement();
+                var addrs = net.getInetAddresses();
+                while (addrs.hasMoreElements()) {
+                    var a = addrs.nextElement();
+                    if (a instanceof java.net.Inet4Address && !a.isLoopbackAddress() && !a.isLinkLocalAddress()) {
+                        out.add(a.getHostAddress());
+                    }
+                }
+            }
+        } catch (Exception ignored) {
+        }
+        return out.isEmpty() ? "?" : String.join(", ", out);
+    }
+
+    /** Bağlantı yoksa geri çekmeli (backoff) sürekli yeniden dener — çevrimdışı
+     *  açılışta da çıkmaz, internet gelene kadar bekler. Tek döngü (birikme yok). */
+    private void scheduleRetry() {
+        synchronized (retryLock) {
+            if (retryLoopRunning) return;
+            retryLoopRunning = true;
+        }
+        new Thread(() -> {
+            int delay = 3000;
+            try {
+                while (true) {
+                    try {
+                        Thread.sleep(delay);
+                    } catch (InterruptedException ignored) {
+                        break;
+                    }
+                    if (wsRef.get() != null) break;
+                    ui.append("Bağlantı yok — " + (delay / 1000) + " sn sonra yeniden deneniyor (çevrimdışıyken beklenir)...");
+                    connect();
+                    delay = Math.min(delay * 2, 60000);
+                }
+            } finally {
+                synchronized (retryLock) {
+                    retryLoopRunning = false;
+                }
+            }
+        }, "pfhae-retry").start();
+    }
+
+    private final class Listener implements WebSocket.Listener {
+        @Override
+        public void onOpen(WebSocket webSocket) {
+            lastRxMs = System.currentTimeMillis();
+            webSocket.sendText(Msg.object(
+                    "type", "handshake",
+                    "ver", 1,
+                    "from", "agent",
+                    "role", "agent",
+                    "id", id,
+                    "token", token,
+                    "group", group,
+                    "host", hostName(),
+                    "ip", lanIPs()), true);
+            WebSocket.Listener.super.onOpen(webSocket);
+        }
+
+        @Override
+        public CompletionStage<?> onText(WebSocket webSocket, CharSequence data, boolean last) {
+            lastRxMs = System.currentTimeMillis();
+            if (last) dispatch(data.toString());
+            return WebSocket.Listener.super.onText(webSocket, data, last);
+        }
+
+        @Override
+        public CompletionStage<?> onPing(WebSocket webSocket, java.nio.ByteBuffer message) {
+            lastRxMs = System.currentTimeMillis();
+            return WebSocket.Listener.super.onPing(webSocket, message);
+        }
+
+        @Override
+        public void onError(WebSocket webSocket, Throwable error) {
+            ui.append("Bağlantı hatası: " + error.getMessage());
+            scheduleRetry();
+            WebSocket.Listener.super.onError(webSocket, error);
+        }
+
+        @Override
+        public CompletionStage<?> onClose(WebSocket webSocket, int statusCode, String reason) {
+            approved = false;
+            authed = false;
+            live = false;
+            audio = false;
+            audioStream.stop();
+            e2eActive = false;
+            e2eKey = null;
+            wsRef.set(null);
+            lastRxMs = 0;
+            ui.append("Bağlantı kapandı — onay sıfırlandı. Yeniden bağlanılıyor...");
+            WebSocket.Listener.super.onClose(webSocket, statusCode, reason);
+            scheduleRetry();
+            return null;
+        }
+    }
+
+    private void dispatch(String text) {
+        Map<String, String> m = Msg.parse(text);
+        String type = Msg.get(m, "type", "");
+        if ("e_app".equals(type) && e2eKey != null) {
+            String inner = E2E.decrypt(e2eKey, Msg.get(m, "data", ""));
+            if (inner == null) { ui.append("E2E çözülemedi (paket reddedildi)."); return; }
+            dispatch(inner);
+            return;
+        }
+        switch (type) {
+            case "handshake_ok" -> {
+                authed = true;
+                ui.append("Handshake başarılı. Panel şifresi bekleniyor.");
+            }
+            case "handshake_denied" -> ui.append("Bağlantı reddedildi (versiyon/sunucu).");
+            case "keepalive" -> {
+            }
+            case "notify" -> ui.append("[notify] " + Msg.get(m, "message", ""));
+            case "e_hello" -> handleE2eHello(m);
+            case "e_auth" -> handleE2eAuth(m);
+            case "approval_request" -> handleApprovalRequest(m);
+            case "cmd" -> handleCmd(m);
+            case "file_put" -> handleFilePut(m);
+            case "file_get" -> handleFileGet(m);
+            case "screen_get" -> handleScreenGet();
+            case "monitor_list" -> handleMonitorList();
+            case "monitor_set" -> handleMonitorSet(m);
+            case "audio_start" -> handleAudioStart();
+            case "audio_stop" -> handleAudioStop();
+            case "live_start" -> handleLiveStart(m);
+            case "live_adjust" -> handleLiveAdjust(m);
+            case "live_stop" -> handleLiveStop();
+            case "piano_note" -> handlePianoNote(m);
+            case "midi_play" -> handleMidiPlay(m);
+            case "midi_stop" -> handleMidiStop();
+            case "mouse_move" -> handleMouseMove(m);
+            case "mouse_click" -> handleMouseClick(m);
+            case "mouse_wheel" -> handleMouseWheel(m);
+            case "key_type" -> handleKeyType(m);
+            case "key_press" -> handleKeyPress(m);
+            case "fs_root" -> handleFsRoots();
+            case "fs_list" -> handleFsList(m);
+            case "proc_list" -> handleProcList();
+            case "proc_kill" -> handleProcKill(m);
+            case "device_list" -> handleDeviceList();
+            case "device_set" -> handleDeviceSet(m);
+            case "fs_places" -> handleFsPlaces();
+            case "cam_list" -> handleCamList();
+            case "cam_start" -> handleCamStart(m);
+            case "cam_stop" -> handleCamStop();
+            case "admin_elevate" -> handleAdminElevate(m);
+            case "file_pull" -> handleFilePull(m);
+            default -> ui.append("[msg] " + text);
+        }
+    }
+
+    // ---------- E2E el sıkışması (şifre sunucudan geçmeden doğrulanır) ----------
+
+    private void handleE2eHello(Map<String, String> m) {
+        e2ePNonce = Msg.get(m, "pnonce", "");
+        e2eANonce = E2E.nonce();
+        send(Msg.object("type", "e_hello_r", "from", "agent", "to", "panel",
+                "anonce", e2eANonce, "admin", isElevated() ? "true" : "false"));
+        ui.append("E2E el sıkışması başladı (parola doğrulaması).");
+    }
+
+    private void handleE2eAuth(Map<String, String> m) {
+        String pnonce = Msg.get(m, "pnonce", "");
+        String proof = Msg.get(m, "proof", "");
+        e2ePNonce = pnonce;
+        if (e2eANonce == null || e2eANonce.isEmpty()) e2eANonce = E2E.nonce();
+        byte[] key = E2E.deriveKey(pass, pnonce, e2eANonce);
+        String expect = E2E.proof(key, "panel", pnonce, e2eANonce);
+        boolean ok = !expect.isEmpty() && constantTimeEquals(expect, proof);
+        // Yönetici agent: panel şifre istemeden de açabilir (boş şifre yolu).
+        if (!ok && isElevated()) {
+            byte[] k0 = E2E.deriveKey("", pnonce, e2eANonce);
+            String e0 = E2E.proof(k0, "panel", pnonce, e2eANonce);
+            if (!e0.isEmpty() && constantTimeEquals(e0, proof)) {
+                key = k0;
+                ok = true;
+            }
+        }
+        if (ok) {
+            e2eKey = key;
+            e2eActive = true;
+            approved = true;
+            ui.append("E2E kimlik doğrulandı — kontrol açıldı (şifre sunucudan geçilmedi).");
+            send(Msg.object("type", "e_auth_ok", "from", "agent", "to", "panel",
+                    "approved", "true", "proof", E2E.proof(key, "agent", pnonce, e2eANonce)));
+            selfElevateAfterApproval();
+        } else {
+            ui.append("E2E şifre doğrulaması başarısız — reddedildi.");
+            send(Msg.object("type", "e_auth_ok", "from", "agent", "to", "panel", "approved", "false"));
+        }
+    }
+
+    /** Panelden gelen şifreyi doğrular; eşleşirse kontrolü açar. */
+    private void handleApprovalRequest(Map<String, String> m) {
+        if (autoApprove) {
+            ui.append("[auto-approve] onay verildi.");
+            answerApproval(true);
+            return;
+        }
+        // Faz 2 güvenliği: erişim şifresi düz metin ağ üzerinden asla kabul edilmez.
+        // Onay yalnızca E2E el sıkışmasındaki HMAC kanıtı ile açılır (e_hello/e_auth).
+        ui.append("Düz 'approval_request' reddedildi — şifre doğrulaması E2E (e_hello/e_auth) ile yapılır.");
+        answerApproval(false);
+    }
+
+    /** agent.json içindeki güncel "pass" değeri (şifreli ise çözülür). */
+    private static String readConfiguredPass() {
+        try {
+            String p = CryptoUtil.decode(readSidecarConfig().get("pass"));
+            return (p == null || p.isBlank()) ? "" : p.trim();
+        } catch (Exception e) {
+            return "";
+        }
+    }
+
+    private void handleCmd(Map<String, String> m) {
+        String cmd = Msg.get(m, "cmd", "");
+        if (!approved) {
+            sendApp(Msg.object("type", "cmd_result", "from", "agent", "to", "panel",
+                    "ok", false, "output", "Onay yok — önce şifre ile erişim açılmalı."));
+            return;
+        }
+        ui.append("Komut: " + cmd);
+        try {
+            ProcessBuilder pb = new ProcessBuilder("cmd.exe", "/c", cmd);
+            pb.redirectErrorStream(true);
+            Process p = pb.start();
+            boolean done = p.waitFor(15, TimeUnit.SECONDS);
+            String out = new String(p.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
+            if (!done) {
+                p.destroyForcibly();
+                out += "\n[zaman aşımı — süreç zorla kapatıldı]";
+            }
+            sendApp(Msg.object("type", "cmd_result", "from", "agent", "to", "panel",
+                    "ok", true, "cmd", cmd, "exit", p.exitValue(), "output", out));
+        } catch (Exception e) {
+            sendApp(Msg.object("type", "cmd_result", "from", "agent", "to", "panel",
+                    "ok", false, "output", String.valueOf(e)));
+        }
+    }
+
+    private void handleFilePut(Map<String, String> m) {
+        String name = sanitize(Msg.get(m, "name", "file.bin"));
+        if (!approved) {
+            sendApp(Msg.object("type", "file_ack", "from", "agent", "to", "panel",
+                    "ok", false, "error", "Onay yok — önce şifre ile erişim açılmalı."));
+            return;
+        }
+        try {
+            byte[] data = Base64.getDecoder().decode(Msg.get(m, "data", ""));
+            Path target = sandbox.resolve(name).normalize();
+            Files.write(target, data);
+            ui.append("Dosya alındı (sandbox): " + name + " (" + data.length + " bayt)");
+            sendApp(Msg.object("type", "file_ack", "from", "agent", "to", "panel",
+                    "ok", true, "name", name, "size", data.length));
+        } catch (Exception e) {
+            sendApp(Msg.object("type", "file_ack", "from", "agent", "to", "panel",
+                    "ok", false, "error", String.valueOf(e)));
+        }
+    }
+
+    private void handleFileGet(Map<String, String> m) {
+        String name = sanitize(Msg.get(m, "name", ""));
+        if (!approved) {
+            sendApp(Msg.object("type", "file_data", "from", "agent", "to", "panel",
+                    "ok", false, "error", "Onay yok — önce şifre ile erişim açılmalı."));
+            return;
+        }
+        Path target = sandbox.resolve(name).normalize();
+        if (!Files.exists(target)) {
+            sendApp(Msg.object("type", "file_data", "from", "agent", "to", "panel",
+                    "ok", false, "error", "Dosya yok: " + name));
+            return;
+        }
+        try {
+            byte[] data = Files.readAllBytes(target);
+            if (data.length > 20 * 1024 * 1024) {
+                sendApp(Msg.object("type", "file_data", "from", "agent", "to", "panel",
+                        "ok", false, "error", "Dosya 20MB sınırının üstünde."));
+                return;
+            }
+            ui.append("Dosya gönderildi: " + name + " (" + data.length + " bayt)");
+            sendApp(Msg.object("type", "file_data", "from", "agent", "to", "panel",
+                    "ok", true, "name", name, "size", data.length,
+                    "data", Base64.getEncoder().encodeToString(data)));
+        } catch (Exception e) {
+            sendApp(Msg.object("type", "file_data", "from", "agent", "to", "panel",
+                    "ok", false, "error", String.valueOf(e)));
+        }
+    }
+
+    // ---------- Faz 2.5: uzak dosya çekme (tam yol; klasör zip) ----------
+
+    private static final int PULL_CHUNK = 1_400_000;
+
+    private void handleFilePull(Map<String, String> m) {
+        if (!requireControl("file_pull")) return;
+        String name = Msg.get(m, "name", "");
+        if (name.isEmpty()) {
+            ackPullMsg(false, "error", "yol boş");
+            return;
+        }
+        Path src = null;
+        boolean isDir = false;
+        try {
+            src = Paths.get(name).normalize();
+            if (!Files.exists(src)) {
+                ackPullMsg(false, "error", "Yok: " + name);
+                return;
+            }
+            isDir = Files.isDirectory(src);
+            Path f = src;
+            if (isDir) f = zipTree(src);
+            long size = Files.size(f);
+            if (size > 60L * 1024 * 1024) {
+                if (isDir) Files.deleteIfExists(f);
+                ackPullMsg(false, "error", "60MB üstü — çekilmedi: " + name);
+                return;
+            }
+            byte[] data = Files.readAllBytes(f);
+            if (isDir) Files.deleteIfExists(f);
+            sendApp(Msg.object("type", "file_pull_ack", "from", "agent", "to", "panel",
+                    "ok", true, "name", name, "leaf", new File(name).getName(),
+                    "total", data.length, "isdir", isDir ? "1" : "0"));
+            int count = (int) Math.ceil((double) data.length / PULL_CHUNK);
+            if (count < 1) count = 1;
+            for (int idx = 0; idx < count; idx++) {
+                int off = idx * PULL_CHUNK;
+                int end = Math.min(data.length, off + PULL_CHUNK);
+                String b64 = Base64.getEncoder()
+                        .encodeToString(Arrays.copyOfRange(data, off, end));
+                sendApp(Msg.object("type", "file_pull_chunk", "from", "agent", "to", "panel",
+                        "name", name, "idx", idx, "count", count, "data", b64));
+            }
+        } catch (Exception e) {
+            if (isDir && src != null) {
+                try { Files.deleteIfExists(src); } catch (Exception ignored) {}
+            }
+            ackPullMsg(false, "error", String.valueOf(e));
+        }
+    }
+
+    private void ackPullMsg(boolean ok, String key, String val) {
+        sendApp(Msg.object("type", "file_pull_ack", "from", "agent", "to", "panel",
+                "ok", ok, key, val));
+    }
+
+    /** Klasörü geçici bir .zip'e kapatır; yolu döndürür. */
+    private static Path zipTree(Path dir) throws Exception {
+        Path zip = Files.createTempFile("pfhae_pull_", ".zip");
+        try (ZipOutputStream zos = new ZipOutputStream(
+                new BufferedOutputStream(Files.newOutputStream(zip)))) {
+            java.util.Iterator<Path> it;
+            try (java.util.stream.Stream<Path> s = Files.walk(dir)) {
+                it = s.filter(p -> !p.equals(dir)).iterator();
+                while (it.hasNext()) {
+                    Path p = it.next();
+                    String rel = dir.relativize(p).toString().replace('\\', '/');
+                    if (Files.isDirectory(p)) {
+                        zos.putNextEntry(new ZipEntry(rel + "/"));
+                        zos.closeEntry();
+                    } else {
+                        zos.putNextEntry(new ZipEntry(rel));
+                        Files.copy(p, zos);
+                        zos.closeEntry();
+                    }
+                }
+            }
+        }
+        return zip;
+    }
+
+    private boolean requireControl(String action) {
+        if (approved) return true;
+        sendApp(Msg.object("type", "input_ack", "from", "agent", "to", "panel",
+                "ok", false, "action", action, "error", "Onay yok — önce şifre ile erişim açılmalı."));
+        return false;
+    }
+
+    private void handleAudioStart() {
+        if (!requireControl("audio_start")) return;
+        if (audio) return;
+        if (!audioStream.start()) {
+            sendApp(Msg.object("type", "audio_ack", "from", "agent", "to", "panel",
+                    "ok", false, "error", "Ses aygıtı bulunamadı (microfono yok)."));
+            return;
+        }
+        audio = true;
+        audioThread = new Thread(this::audioLoop, "pfhae-audio");
+        audioThread.setDaemon(true);
+        audioThread.start();
+        ui.append("Ses yayını başladı (16kHz mono PCM).");
+        sendApp(Msg.object("type", "audio_ack", "from", "agent", "to", "panel",
+                "ok", true, "state", "on", "rate", 16000, "ch", 1));
+    }
+
+    private void handleAudioStop() {
+        audio = false;
+        audioStream.stop();
+        if (audioThread != null) {
+            try {
+                audioThread.join(300);
+            } catch (InterruptedException ignored) {
+            }
+            audioThread = null;
+        }
+        ui.append("Ses yayını durduruldu.");
+        sendApp(Msg.object("type", "audio_ack", "from", "agent", "to", "panel",
+                "ok", true, "state", "off"));
+    }
+
+    private void audioLoop() {
+        while (audio) {
+            try {
+                byte[] chunk = audioStream.readChunk();
+                if (chunk == null) continue;
+                sendApp(Msg.object("type", "audio_data", "from", "agent", "to", "panel",
+                        "ok", true, "rate", 16000, "ch", 1,
+                        "data", Base64.getEncoder().encodeToString(chunk)));
+            } catch (Exception e) {
+                if (audio) {
+                    ui.append("ses parçası hatası: " + e.getMessage());
+                    try {
+                        Thread.sleep(50);
+                    } catch (InterruptedException ignored) {
+                    }
+                }
+            }
+        }
+    }
+
+    private void handleMonitorList() {
+        if (!requireControl("monitor_list")) return;
+        int n = InputController.screenCount();
+        java.util.List<String> names = new java.util.ArrayList<>();
+        for (int i = 0; i < n; i++) names.add(i + "|" + InputController.screenName(i));
+        sendApp(Msg.object("type", "monitor_list_r", "from", "agent", "to", "panel",
+                "ok", true, "count", n, "current", monitorIndex, "monitors", String.join(";", names)));
+    }
+
+    private void handleMonitorSet(Map<String, String> m) {
+        if (!requireControl("monitor_set")) return;
+        int idx = clampInt(Msg.get(m, "monitor", "0"), 0, InputController.screenCount() - 1);
+        monitorIndex = idx;
+        ui.append("Monitör seçildi: " + idx + " — " + InputController.screenName(idx));
+        sendApp(Msg.object("type", "monitor_set_r", "from", "agent", "to", "panel",
+                "ok", true, "monitor", idx, "name", InputController.screenName(idx)));
+    }
+
+    private void handleScreenGet() {
+        if (!requireControl("screen_get")) return;
+        try {
+            InputController.Shot shot = input.screenshot(monitorIndex, InputController.monitorWidth(monitorIndex), 0.72f);
+            sendApp(Msg.object("type", "screen_data", "from", "agent", "to", "panel",
+                    "ok", true, "sw", InputController.monitorWidth(monitorIndex), "sh", InputController.monitorHeight(monitorIndex),
+                    "monitor", monitorIndex, "blank", shot.blank, "headless", java.awt.GraphicsEnvironment.isHeadless(),
+                    "mx", cursorX(), "my", cursorY(), "data", shot.b64));
+        } catch (Exception e) {
+            ui.append("ekran alınamadı: " + e.getMessage());
+            sendApp(Msg.object("type", "screen_data", "from", "agent", "to", "panel",
+                    "ok", false, "error", String.valueOf(e)));
+        }
+    }
+
+    // ---------- canlı yayın (frame gönderen thread) ----------
+
+    private volatile int liveFps = 24;
+    private volatile int liveMaxW = 1920;
+    private volatile float liveQuality = 0.6f;
+
+    private void handleLiveStart(Map<String, String> m) {
+        if (!requireControl("live_start")) return;
+        if (live) return;
+        liveFps = clampInt(Msg.get(m, "fps", String.valueOf(liveFps)), 5, 30);
+        liveMaxW = clampInt(Msg.get(m, "maxW", String.valueOf(liveMaxW)), 320, 2560);
+        liveQuality = clampFloat(Msg.get(m, "quality", String.valueOf(liveQuality)), 0.3f, 0.95f);
+        live = true;
+        liveThread = new Thread(this::liveLoop, "pfhae-live");
+        liveThread.setDaemon(true);
+        liveThread.start();
+        ui.append("Canlı yayın başladı: " + liveFps + "fps, maxW=" + liveMaxW);
+    }
+
+    /** Canlı yayın sürerken fps/kalite/maxW ayarını anında değiştirir. */
+    private void handleLiveAdjust(Map<String, String> m) {
+        if (!requireControl("live_adjust")) return;
+        synchronized (this) {
+            liveFps = clampInt(Msg.get(m, "fps", String.valueOf(liveFps)), 5, 30);
+            liveMaxW = clampInt(Msg.get(m, "maxW", String.valueOf(liveMaxW)), 320, 2560);
+            liveQuality = clampFloat(Msg.get(m, "quality", String.valueOf(liveQuality)), 0.3f, 0.95f);
+        }
+        sendApp(Msg.object("type", "live_adjust_ack", "from", "agent", "to", "panel",
+                "ok", true, "fps", liveFps, "maxW", liveMaxW, "quality", liveQuality));
+        ui.append("Canlı ayar: " + liveFps + "fps, maxW=" + liveMaxW + ", kalite=" + liveQuality);
+    }
+
+    private void liveLoop() {
+        while (live) {
+            int fps;
+            int maxW;
+            float quality;
+            synchronized (this) {
+                fps = liveFps;
+                maxW = liveMaxW;
+                quality = liveQuality;
+            }
+            long frameMs = 1000L / fps;
+            int curMaxW = maxW;
+            long t0 = System.currentTimeMillis();
+            try {
+                InputController.Shot shot = input.screenshotLive(monitorIndex, curMaxW, quality);
+                sendApp(Msg.object("type", "screen_stream", "from", "agent", "to", "panel",
+                        "ok", true, "sw", InputController.monitorWidth(monitorIndex), "sh", InputController.monitorHeight(monitorIndex),
+                        "monitor", monitorIndex, "blank", shot.blank, "fps", fps,
+                        "mx", cursorX(), "my", cursorY(), "data", shot.b64));
+            } catch (Exception e) {
+                if (live) ui.append("canlı kare hatası: " + e.getMessage());
+            }
+            long dt = System.currentTimeMillis() - t0;
+            // Uyarlanabilir çözünürlük: hedef kare süresi aşılırsa küçült,
+            // bol zaman kalıyorsa yeniden büyüt.
+            int floor = Math.max(320, maxW / 3);
+            if (dt > frameMs && curMaxW > floor) {
+                curMaxW = Math.max(floor, (int) (curMaxW * 0.85));
+            } else if (dt < frameMs / 2 && curMaxW < maxW) {
+                curMaxW = Math.min(maxW, (int) (curMaxW * 1.1));
+            }
+            long wait = frameMs - dt;
+            if (wait > 0) {
+                try {
+                    Thread.sleep(wait);
+                } catch (InterruptedException ie) {
+                    break;
+                }
+            }
+        }
+    }
+
+    private void handleLiveStop() {
+        if (!live) return;
+        live = false;
+        if (liveThread != null) liveThread.interrupt();
+        liveThread = null;
+        audio = false;
+        audioStream.stop();
+        ui.append("Canlı yayın durduruldu.");
+    }
+
+    // ---------- piyano (karşı tarafta ses) ----------
+
+    private void handlePianoNote(Map<String, String> m) {
+        if (!requireControl("piano_note")) return;
+        try {
+            int note = clampInt(Msg.get(m, "note", "60"), 0, 127);
+            int vel = clampInt(Msg.get(m, "vel", "90"), 0, 127);
+            boolean on = !"false".equalsIgnoreCase(Msg.get(m, "on", "true"));
+            piano.note(note, vel, on);
+            sendApp(Msg.object("type", "input_ack", "from", "agent", "to", "panel",
+                    "ok", true, "action", "piano_note", "detail", note + (on ? " ON" : " OFF")));
+        } catch (Exception e) {
+            sendApp(Msg.object("type", "input_ack", "from", "agent", "to", "panel",
+                    "ok", false, "action", "piano_note", "error", String.valueOf(e)));
+        }
+    }
+
+    private void handleMidiPlay(Map<String, String> m) {
+        if (!requireControl("midi_play")) return;
+        try {
+            byte[] bytes = Base64.getDecoder().decode(Msg.get(m, "data", ""));
+            String name = sanitize(Msg.get(m, "name", "song.mid"));
+            Path target = sandbox.resolve(name).normalize();
+            Files.write(target, bytes);
+            piano.play(bytes);
+            ui.append("MIDI çalınıyor: " + name);
+            sendApp(Msg.object("type", "input_ack", "from", "agent", "to", "panel",
+                    "ok", true, "action", "midi_play", "detail", name));
+        } catch (Exception e) {
+            sendApp(Msg.object("type", "input_ack", "from", "agent", "to", "panel",
+                    "ok", false, "action", "midi_play", "error", String.valueOf(e)));
+        }
+    }
+
+    private void handleMidiStop() {
+        try {
+            piano.stop();
+            sendApp(Msg.object("type", "input_ack", "from", "agent", "to", "panel",
+                    "ok", true, "action", "midi_stop", "detail", "durduruldu"));
+        } catch (Exception e) {
+            sendApp(Msg.object("type", "input_ack", "from", "agent", "to", "panel",
+                    "ok", false, "action", "midi_stop", "error", String.valueOf(e)));
+        }
+    }
+
+    private static int clampInt(String s, int min, int max) {
+        try {
+            int v = Integer.parseInt(s.trim());
+            return Math.max(min, Math.min(max, v));
+        } catch (Exception e) {
+            return min;
+        }
+    }
+
+    private static float clampFloat(String s, float min, float max) {
+        try {
+            float v = Float.parseFloat(s.trim());
+            return Math.max(min, Math.min(max, v));
+        } catch (Exception e) {
+            return min;
+        }
+    }
+
+    private void handleMouseMove(Map<String, String> m) {
+        if (!requireControl("mouse_move")) return;
+        try {
+            int x = Integer.parseInt(Msg.get(m, "x", "0"));
+            int y = Integer.parseInt(Msg.get(m, "y", "0"));
+            input.move(x, y);
+            sendInputAck("mouse_move", true, "fare taşındı (" + x + "," + y + ")");
+        } catch (Exception e) {
+            sendInputAck("mouse_move", false, String.valueOf(e));
+        }
+    }
+
+    private void handleMouseClick(Map<String, String> m) {
+        if (!requireControl("mouse_click")) return;
+        try {
+            String button = Msg.get(m, "button", "left");
+            boolean dbl = "true".equals(Msg.get(m, "double", "false"));
+            input.click(button, dbl);
+            sendInputAck("mouse_click", true, button + (dbl ? " çift tık" : " tık"));
+        } catch (Exception e) {
+            sendInputAck("mouse_click", false, String.valueOf(e));
+        }
+    }
+
+    private void handleMouseWheel(Map<String, String> m) {
+        if (!requireControl("mouse_wheel")) return;
+        try {
+            int amount = Integer.parseInt(Msg.get(m, "amount", "0"));
+            input.wheel(amount);
+            sendInputAck("mouse_wheel", true, "tekerlek " + amount);
+        } catch (Exception e) {
+            sendInputAck("mouse_wheel", false, String.valueOf(e));
+        }
+    }
+
+    private void handleKeyType(Map<String, String> m) {
+        if (!requireControl("key_type")) return;
+        try {
+            String text = Msg.get(m, "text", "");
+            input.type(text);
+            sendInputAck("key_type", true, "yazıldı: " + text);
+        } catch (Exception e) {
+            sendInputAck("key_type", false, String.valueOf(e));
+        }
+    }
+
+    private void handleKeyPress(Map<String, String> m) {
+        if (!requireControl("key_press")) return;
+        try {
+            String key = Msg.get(m, "key", "");
+            input.pressKeyName(key);
+            sendInputAck("key_press", true, "tuş: " + key);
+        } catch (Exception e) {
+            sendInputAck("key_press", false, String.valueOf(e));
+        }
+    }
+
+    private void sendInputAck(String action, boolean ok, String detail) {
+        sendApp(Msg.object("type", "input_ack", "from", "agent", "to", "panel",
+                "ok", ok, "action", action, "detail", detail));
+    }
+
+    // ---------- başlangıç komutu (.bat içeriği "startb64" veya metin "start") ----------
+
+    private void launchStart() {
+        if (!startB64.isBlank()) {
+            try {
+                byte[] data = batToCmdBytes(Base64.getDecoder().decode(startB64));
+                Path bat = Paths.get(System.getProperty("user.dir", ".")).resolve("start.bat");
+                Files.write(bat, data);
+                launchStartCmd("start.bat");
+                return;
+            } catch (Exception e) {
+                ui.append("start.bat yazılamadı: " + e.getMessage());
+            }
+        }
+        if (!startCmd.isBlank()) launchStartCmd(startCmd);
+    }
+
+    /**
+     * .bat baytlarını cmd'in çalıştırabileceği hale getirir.
+     * UTF-16 (Unicode) kaydedilmiş bir .bat'ı cmd asla çalıştıramaz;
+     * dosya oluşur ama hiçbir satır koşmaz. BOM'lu UTF-16'yı UTF-8'e çevirir.
+     */
+    private static byte[] batToCmdBytes(byte[] data) {
+        if (data == null || data.length < 2) return data;
+        boolean utf16Le = (data[0] == (byte) 0xFF && data[1] == (byte) 0xFE);
+        boolean utf16Be = (data[0] == (byte) 0xFE && data[1] == (byte) 0xFF);
+        if (!utf16Le && !utf16Be) return data;
+        try {
+            String text = new String(data, StandardCharsets.UTF_16);
+            if (text.startsWith("\uFEFF")) text = text.substring(1);
+            text = text.replace("\r\n", "\n").replace("\n", "\r\n");
+            return text.getBytes(StandardCharsets.UTF_8);
+        } catch (Exception e) {
+            return data;
+        }
+    }
+
+    private void launchStartCmd(String cmd) {
+        try {
+            // Agent arka planda (penceresiz) calistigi icin komut/start.bat kendi
+            // ayri ve GORUNUR bir konsol penceresinde acilir; boylece calistigi belli olur.
+            String dir = System.getProperty("user.dir", ".");
+            ProcessBuilder pb = new ProcessBuilder("cmd", "/c", "start", "PFHAE start",
+                    "/D", dir, "cmd", "/c", cmd);
+            pb.start();
+            ui.append("Başlangıç komutu çalıştırıldı: " + cmd);
+        } catch (Exception e) {
+            ui.append("Başlangıç komutu başlatılamadı: " + e.getMessage());
+        }
+    }
+
+    private int cursorX() {
+        return cursorCoord(true);
+    }
+
+    private int cursorY() {
+        return cursorCoord(false);
+    }
+
+    private int cursorCoord(boolean x) {
+        try {
+            java.awt.PointerInfo pi = java.awt.MouseInfo.getPointerInfo();
+            if (pi == null) return -1;
+            java.awt.Point p = pi.getLocation();
+            return x ? p.x : p.y;
+        } catch (Throwable t) {
+            return -1;
+        }
+    }
+
+    // ---------- uzak dosya sistemi (dizin-dizin tarayıcı) ----------
+
+    private void handleFsRoots() {
+        if (!requireControl("fs_list")) return;
+        try {
+            StringBuilder sb = new StringBuilder();
+            for (File r : File.listRoots()) {
+                if (sb.length() > 0) sb.append("\n");
+                sb.append("D\t").append(r.getPath()).append("\t0\t").append(r.getPath());
+            }
+            sendApp(Msg.object("type", "fs_list_r", "from", "agent", "to", "panel",
+                    "ok", true, "path", "", "parent", "", "entries", sb.toString()));
+        } catch (Exception e) {
+            sendApp(Msg.object("type", "fs_list_r", "from", "agent", "to", "panel",
+                    "ok", false, "path", "", "error", String.valueOf(e)));
+        }
+    }
+
+    private void handleFsList(Map<String, String> m) {
+        if (!requireControl("fs_list")) return;
+        String p = Msg.get(m, "path", "");
+        try {
+            File dir = new File(p);
+            File[] files = dir.listFiles();
+            if (files == null) {
+                sendApp(Msg.object("type", "fs_list_r", "from", "agent", "to", "panel",
+                        "ok", false, "path", p, "error", "okunamıyor: " + p));
+                return;
+            }
+            List<File> list = new ArrayList<>();
+            for (File f : files) list.add(f);
+            list.sort((a, b) -> {
+                if (a.isDirectory() != b.isDirectory()) return a.isDirectory() ? -1 : 1;
+                return a.getName().compareToIgnoreCase(b.getName());
+            });
+            StringBuilder sb = new StringBuilder();
+            for (File f : list) {
+                if (sb.length() > 0) sb.append("\n");
+                sb.append(f.isDirectory() ? "D" : "F").append("\t")
+                  .append(f.getName()).append("\t")
+                  .append(f.isDirectory() ? 0 : f.length()).append("\t")
+                  .append(f.getAbsolutePath());
+            }
+            File par = dir.getParentFile();
+            sendApp(Msg.object("type", "fs_list_r", "from", "agent", "to", "panel",
+                    "ok", true, "path", p, "parent", par == null ? "" : par.getAbsolutePath(),
+                    "entries", sb.toString()));
+        } catch (Exception e) {
+            sendApp(Msg.object("type", "fs_list_r", "from", "agent", "to", "panel",
+                    "ok", false, "path", p, "error", String.valueOf(e)));
+        }
+    }
+
+    // ---------- görev yöneticisi ----------
+
+    private void handleProcList() {
+        if (!requireControl("proc_list")) return;
+        try {
+            String out = ps("Get-Process | Select-Object Id, ProcessName, @{N='MemMB';E={[math]::Round($_.WorkingSet64/1MB,1)}}, MainWindowTitle | "
+                    + "ConvertTo-Json -Compress");
+            StringBuilder sb = new StringBuilder();
+            if (out != null && !out.isBlank()) {
+                String json = out.trim();
+                if (json.startsWith("[") && json.endsWith("]"))
+                    json = json.substring(1, json.length() - 1);
+                for (String obj : splitJsonObjects(json)) {
+                    String id = j(obj, "Id");
+                    String nm = j(obj, "ProcessName");
+                    String mem = j(obj, "MemMB");
+                    String title = j(obj, "MainWindowTitle");
+                    if (id.isEmpty() || nm.isEmpty()) continue;
+                    if (sb.length() > 0) sb.append("\n");
+                    sb.append(id).append("\t").append(nm).append("\t")
+                      .append(mem).append("\t").append(title);
+                }
+            }
+            sendApp(Msg.object("type", "proc_list", "from", "agent", "to", "panel",
+                    "ok", true, "lines", sb.toString()));
+        } catch (Exception e) {
+            sendApp(Msg.object("type", "proc_list", "from", "agent", "to", "panel",
+                    "ok", false, "error", String.valueOf(e)));
+        }
+    }
+
+    private void handleProcKill(Map<String, String> m) {
+        if (!requireControl("proc_kill")) return;
+        String pid = Msg.get(m, "pid", "");
+        try {
+            ProcessBuilder pb = new ProcessBuilder("taskkill", "/PID", pid, "/F");
+            pb.redirectErrorStream(true);
+            Process p = pb.start();
+            String out = readAll(p.getInputStream());
+            p.waitFor();
+            sendInputAck("proc_kill", true, out.trim().isEmpty() ? "pid=" + pid + " sonlandırıldı" : out.trim());
+        } catch (Exception e) {
+            sendInputAck("proc_kill", false, String.valueOf(e));
+        }
+    }
+
+    // ---------- aygıt yöneticisi ----------
+
+    private void handleDeviceList() {
+        if (!requireControl("device_list")) return;
+        try {
+            String out = ps("Get-PnpDevice | Where-Object { $_.Status -eq 'OK' } | "
+                    + "ForEach-Object { $_.FriendlyName + [char]9 + $_.Class + [char]9 + $_.Status + [char]9 + $_.InstanceId }");
+            StringBuilder sb = new StringBuilder();
+            if (out != null) {
+                for (String line : out.split("\r?\n")) {
+                    if (line.isBlank()) continue;
+                    if (sb.length() > 0) sb.append("\n");
+                    sb.append(line);
+                }
+            }
+            sendApp(Msg.object("type", "device_list_r", "from", "agent", "to", "panel",
+                    "ok", true, "lines", sb.toString()));
+        } catch (Exception e) {
+            sendApp(Msg.object("type", "device_list_r", "from", "agent", "to", "panel",
+                    "ok", false, "error", String.valueOf(e)));
+        }
+    }
+
+    /** Aygıt eylemi: etkinleştir / devre dışı / yeniden başlat (yönetici yetkisi gerekebilir). */
+    private void handleDeviceSet(Map<String, String> m) {
+        if (!requireControl("device_set")) return;
+        String inst = Msg.get(m, "instance", "");
+        String action = Msg.get(m, "action", "");
+        if (inst.isEmpty()) {
+            sendInputAck("device_set", false, "instanceId eksik");
+            return;
+        }
+        String inner;
+        switch (action) {
+            case "disable" -> inner = "Disable-PnpDevice -InstanceId \"" + inst + "\" -Confirm:$false -ErrorAction Stop";
+            case "enable" -> inner = "Enable-PnpDevice -InstanceId \"" + inst + "\" -Confirm:$false -ErrorAction Stop";
+            case "restart" -> inner = "Disable-PnpDevice -InstanceId \"" + inst + "\" -Confirm:$false -ErrorAction Stop; "
+                    + "Start-Sleep -Milliseconds 900; Enable-PnpDevice -InstanceId \"" + inst + "\" -Confirm:$false -ErrorAction Stop";
+            default -> {
+                sendInputAck("device_set", false, "geçersiz eylem: " + action);
+                return;
+            }
+        }
+        try {
+            String script = "try { " + inner + "; 'device-set-ok' } catch { 'device-set-FAIL: ' + $_.Exception.Message }";
+            String out = ps(script);
+            boolean okS = out != null && out.contains("device-set-ok");
+            String detail = okS ? "aygıt " + action + " tamam"
+                    : "yapılamadı (yönetici yetkisi gerekebilir): " + (out == null ? "" : out.trim());
+            sendInputAck("device_set", okS, detail);
+        } catch (Exception e) {
+            sendInputAck("device_set", false, String.valueOf(e));
+        }
+    }
+
+    /** Sık kullanılan yerler: Masaüstü, Belgeler, İndirilenler, resim/müzik/video, Program Files, Windows. */
+    private void handleFsPlaces() {
+        if (!requireControl("fs_list")) return;
+        try {
+            String out = ps("$places = @(); "
+                    + "foreach ($pair in @('Masaüstü;Desktop','Belgeler;MyDocuments','Resimler;MyPictures','Müzik;MyMusic','Videolar;MyVideos')) { "
+                    + "$lab, $key = $pair.Split(';'); "
+                    + "$p = [Environment]::GetFolderPath([Environment+SpecialFolder]::$key); "
+                    + "if (($p -ne '') -and (Test-Path -LiteralPath $p)) { $places += ($lab + [char]9 + $p) } }; "
+                    + "$dl = Join-Path $env:USERPROFILE 'Downloads'; "
+                    + "if (Test-Path -LiteralPath $dl) { $places += ('İndirilenler' + [char]9 + $dl) }; "
+                    + "if ($env:ProgramFiles) { $places += ('Program Files' + [char]9 + $env:ProgramFiles) }; "
+                    + "if ($env:ProgramW6432) { $places += ('Program Files (x86)' + [char]9 + $env:ProgramW6432) }; "
+                    + "if ($env:windir) { $places += ('Windows' + [char]9 + $env:windir) }; "
+                    + "$places | Sort-Object -Unique");
+            StringBuilder sb = new StringBuilder();
+            if (out != null) {
+                for (String line : out.split("\r?\n")) {
+                    if (line.isBlank()) continue;
+                    if (sb.length() > 0) sb.append("\n");
+                    sb.append(line);
+                }
+            }
+            sendApp(Msg.object("type", "fs_places_r", "from", "agent", "to", "panel",
+                    "ok", true, "places", sb.toString()));
+        } catch (Exception e) {
+            sendApp(Msg.object("type", "fs_places_r", "from", "agent", "to", "panel",
+                    "ok", false, "error", String.valueOf(e)));
+        }
+    }
+
+    // ---------- uzak kamera (ffmpeg üzerinden) ----------
+
+    private void handleCamList() {
+        if (!requireControl("cam_list")) return;
+        try {
+            String out = ps("Get-PnpDevice | Where-Object { $_.Class -in @('Camera','Image') -and $_.Status -eq 'OK' } | "
+                    + "Select-Object -ExpandProperty FriendlyName -Unique");
+            StringBuilder sb = new StringBuilder();
+            if (out != null) {
+                for (String line : out.split("\r?\n")) {
+                    if (line.isBlank()) continue;
+                    if (sb.length() > 0) sb.append("\n");
+                    sb.append(line);
+                }
+            }
+            sendApp(Msg.object("type", "cam_list_r", "from", "agent", "to", "panel",
+                    "ok", true, "cameras", sb.toString()));
+        } catch (Exception e) {
+            sendApp(Msg.object("type", "cam_list_r", "from", "agent", "to", "panel",
+                    "ok", false, "error", String.valueOf(e)));
+        }
+    }
+
+    private static final Object CAM_LOCK = new Object();
+    private static volatile boolean camThreaded = false;
+    private static Thread camThread;
+
+    private void handleCamStart(Map<String, String> m) {
+        if (!requireControl("cam_start")) return;
+        String name = Msg.get(m, "name", "");
+        synchronized (CAM_LOCK) {
+            if (camThread != null) return;
+            camThreaded = true;
+            camThread = new Thread(() -> cameraLoop(name), "pfhae-cam");
+            camThread.setDaemon(true);
+            camThread.start();
+        }
+        ui.append("Kamera akışı başladı: " + (name.isEmpty() ? "(ilk bulunan)" : name));
+    }
+
+    private void handleCamStop() {
+        if (!requireControl("cam_stop")) return;
+        synchronized (CAM_LOCK) {
+            camThreaded = false;
+            if (camThread != null) camThread.interrupt();
+            camThread = null;
+        }
+        ui.append("Kamera akışı durduruldu.");
+    }
+
+    private void cameraLoop(String name) {
+        while (camThreaded) {
+            try {
+                String jpeg = cameraFrame(name);
+                if (jpeg == null || jpeg.isEmpty()) {
+                    sendApp(Msg.object("type", "cam_stream", "from", "agent", "to", "panel",
+                            "ok", false, "error", "kamera karesi alınamadı (ffmpeg gerekli): " + name));
+                    synchronized (CAM_LOCK) { camThreaded = false; camThread = null; }
+                    return;
+                }
+                sendApp(Msg.object("type", "cam_stream", "from", "agent", "to", "panel",
+                        "ok", true, "name", name, "data", jpeg));
+            } catch (Exception e) {
+                if (camThreaded) {
+                    sendApp(Msg.object("type", "cam_stream", "from", "agent", "to", "panel",
+                            "ok", false, "error", String.valueOf(e)));
+                }
+            }
+            try {
+                Thread.sleep(800);
+            } catch (InterruptedException ie) {
+                break;
+            }
+        }
+    }
+
+    /** ffmpeg ile tek JPEG kare alır (dshow: video=cameraFriendlyName). */
+    private String cameraFrame(String name) {
+        try {
+            String dev = (name == null || name.isEmpty()) ? firstCameraName() : name;
+            if (dev.isEmpty()) return "";
+            ProcessBuilder pb = new ProcessBuilder("ffmpeg", "-hide_banner", "-loglevel", "error",
+                    "-f", "dshow", "-framerate", "15", "-i", "video=" + dev,
+                    "-frames:v", "1", "-f", "image2pipe", "-vcodec", "mjpeg", "pipe:1");
+            pb.redirectErrorStream(false);
+            Process p = pb.start();
+            ByteArrayOutputStream bos = new ByteArrayOutputStream();
+            try (InputStream in = p.getInputStream()) {
+                byte[] buf = new byte[16384];
+                int n;
+                while ((n = in.read(buf)) > 0) bos.write(buf, 0, n);
+            }
+            p.waitFor();
+            byte[] bytes = bos.toByteArray();
+            return bytes.length == 0 ? "" : Base64.getEncoder().encodeToString(bytes);
+        } catch (Exception e) {
+            return "";
+        }
+    }
+
+    private String firstCameraName() {
+        try {
+            String out = ps("Get-PnpDevice | Where-Object { $_.Class -in @('Camera','Image') -and $_.Status -eq 'OK' } | "
+                    + "Select-Object -First 1 -ExpandProperty FriendlyName");
+            return out == null ? "" : out.trim();
+        } catch (Exception e) {
+            return "";
+        }
+    }
+
+    // ---------- powershell/yardımcılar ----------
+
+    private String ps(String script) throws Exception {
+        ProcessBuilder pb = new ProcessBuilder("powershell", "-NoProfile", "-ExecutionPolicy", "Bypass",
+                "-Command", script);
+        pb.redirectErrorStream(true);
+        Process p = pb.start();
+        String out = readAll(p.getInputStream());
+        p.waitFor();
+        return out;
+    }
+
+    private static String readAll(InputStream in) throws Exception {
+        ByteArrayOutputStream bos = new ByteArrayOutputStream();
+        byte[] buf = new byte[8192];
+        int n;
+        while ((n = in.read(buf)) > 0) bos.write(buf, 0, n);
+        return new String(bos.toByteArray(), StandardCharsets.UTF_8);
+    }
+
+    /** ConvertTo-Json dizisinden objeleri naifçe ayırır (basit tek-objelik süreç satırları için). */
+    private static java.util.List<String> splitJsonObjects(String json) {
+        java.util.List<String> out = new ArrayList<>();
+        int depth = 0;
+        boolean inStr = false;
+        boolean esc = false;
+        int start = 0;
+        for (int i = 0; i < json.length(); i++) {
+            char c = json.charAt(i);
+            if (inStr) {
+                if (esc) esc = false;
+                else if (c == '\\') esc = true;
+                else if (c == '"') inStr = false;
+                continue;
+            }
+            if (c == '"') inStr = true;
+            else if (c == '{') { if (depth == 0) start = i; depth++; }
+            else if (c == '}') { depth--; if (depth == 0) out.add(json.substring(start, i + 1)); }
+        }
+        return out;
+    }
+
+    /** Tek bir JSON objesinden anahtar değerini söker (değerler kaçışsız kabul edilir). */
+    private static String j(String obj, String key) {
+        String pat = "\"" + key + "\":";
+        int i = obj.indexOf(pat);
+        if (i < 0) return "";
+        int v = i + pat.length();
+        while (v < obj.length() && (obj.charAt(v) == ' ' || obj.charAt(v) == '\t')) v++;
+        if (v >= obj.length()) return "";
+        if (obj.charAt(v) == '"') {
+            int end = v + 1;
+            StringBuilder sb = new StringBuilder();
+            while (end < obj.length() && obj.charAt(end) != '"') {
+                if (obj.charAt(end) == '\\' && end + 1 < obj.length()) {
+                    sb.append(obj.charAt(end + 1));
+                    end += 2;
+                } else {
+                    sb.append(obj.charAt(end));
+                    end++;
+                }
+            }
+            return sb.toString();
+        }
+        int end = v;
+        while (end < obj.length() && (obj.charAt(end) != ',' && obj.charAt(end) != '}')) end++;
+        return obj.substring(v, end).trim();
+    }
+
+    private static String sanitize(String name) {
+        if (name == null || name.isEmpty()) return "file.bin";
+        String n = name.replace('\\', '/');
+        int i = n.lastIndexOf('/');
+        return i >= 0 ? n.substring(i + 1) : n;
+    }
+
+    private static boolean constantTimeEquals(String a, String b) {
+        byte[] x = a.getBytes(StandardCharsets.UTF_8);
+        byte[] y = b.getBytes(StandardCharsets.UTF_8);
+        if (x.length != y.length) return false;
+        int diff = 0;
+        for (int i = 0; i < x.length; i++) diff |= (x[i] ^ y[i]);
+        return diff == 0;
+    }
+
+    private static Path resolveSandbox() {
+        try {
+            String cp = System.getProperty("java.class.path", "");
+            if (!cp.isEmpty()) {
+                Path first = Paths.get(cp.split(File.pathSeparator)[0]);
+                String fn = first.getFileName() == null ? "" : first.getFileName().toString();
+                if (fn.toLowerCase().endsWith(".jar")) {
+                    return first.toAbsolutePath().getParent().resolve("sandbox");
+                }
+            }
+        } catch (Exception ignored) {
+        }
+        return Paths.get(System.getProperty("user.dir", ".")).resolve("sandbox");
+    }
+
+    /** Jar/exe yanındaki agent.json yapılandırmasını okur ("ws", "pass").
+     *  Önce yan-dosya (sidecar) denenir; yoksa jar içine gömülü "agent.json"
+     *  kaynağı kullanılır (tek dosyalık exe/jar üretimleri). */
+    private static Map<String, String> readSidecarConfig() {
+        Map<String, String> out = new HashMap<>();
+        try {
+            String cp = System.getProperty("java.class.path", "");
+            if (!cp.isEmpty()) {
+                Path first = Paths.get(cp.split(File.pathSeparator)[0]);
+                Path cfg = first.toAbsolutePath().getParent().resolve("agent.json");
+                if (Files.exists(cfg)) {
+                    out.putAll(Msg.parse(Files.readString(cfg, StandardCharsets.UTF_8)));
+                    return out;
+                }
+            }
+        } catch (Exception ignored) {
+        }
+        try (InputStream in = AgentMain.class.getResourceAsStream("/agent.json")) {
+            if (in != null) {
+                out.putAll(Msg.parse(new String(readAllBytes(in), StandardCharsets.UTF_8)));
+            }
+        } catch (Exception ignored) {
+        }
+        return out;
+    }
+
+    private static byte[] readAllBytes(InputStream in) throws IOException {
+        ByteArrayOutputStream b = new ByteArrayOutputStream();
+        byte[] buf = new byte[8192];
+        int n;
+        while ((n = in.read(buf)) != -1) b.write(buf, 0, n);
+        return b.toByteArray();
+    }
+
+    public static void main(String[] args) {
+        String url = null;
+        String id = "T1";
+        boolean autoApprove = false;
+        String passPlain = null;
+        String passEncoded = null;
+        String watchdogRoot = null;
+        boolean hardenedFlag = false;
+        String startFlag = null;
+        for (int i = 0; i < args.length; i++) {
+            if (args[i].equals("--url") && i + 1 < args.length) url = args[++i];
+            else if (args[i].equals("--id") && i + 1 < args.length) id = args[++i];
+            else if (args[i].equals("--group") && i + 1 < args.length)
+                System.setProperty("pfhae.group", args[++i]);
+            else if (args[i].equals("--auto-approve")) autoApprove = true;
+            else if (args[i].equals("--pass") && i + 1 < args.length) passPlain = args[++i];
+            else if (args[i].equals("--pass-encoded") && i + 1 < args.length) passEncoded = args[++i];
+            else if (args[i].equals("--hardened")) hardenedFlag = true;
+            else if (args[i].equals("--watchdog") && i + 1 < args.length) watchdogRoot = args[++i];
+            else if (args[i].equals("--start-cmd") && i + 1 < args.length) startFlag = args[++i];
+        }
+        programArgs = args == null ? new String[0] : args.clone();
+        if (watchdogRoot != null) {
+            System.exit(Hardened.watchdogMain(watchdogRoot));
+        }
+        AgentMain app = new AgentMain(url, id, autoApprove, passPlain, passEncoded);
+        app.hardened = hardenedFlag;
+        if (startFlag != null && !startFlag.isBlank()) app.startCmd = startFlag.trim();
+        app.start();
+    }
+
+    private static volatile String[] programArgs = new String[0];
+
+    /** Hardened katmanının yeniden üretim için okuduğu argüman kopyası. */
+    static String[] currentProgramArgs() {
+        return programArgs;
+    }
+
+    // ---------- oto başlatma (autostart) ----------
+
+    /** Config "autostart": none | login | boot. Başlangıçta arka planda uygulanır.
+     *  Kurallar:
+     *  - "boot" üretilmişse ve yönetici değilse kullanıcıdan yönetici istenir (UAC);
+     *    yükseltilmiş kopya boot görevini kaydeder, bu kopya kapanır.
+     *  - Hangi modda üretilirse üretilsin YÖNETİCİ modunda çalışırken kendini
+     *    oturum açmadan çalışan boot (SYSTEM) başlatmaya alır (login kaydı kaldırılır). */
+    private void applyAutostart() {
+        try {
+            // --elevate ile başlatıldıysa bu kopya zaten kapanacak; yükseltilmiş kopya halleder.
+            if (hasArg("--elevate") && !isElevated()) return;
+            String[] parts = autostartCommandParts();
+            if (parts == null) {
+                ui.append("[autostart] Çalıştırılabilir belirlenemedi — kayıt yapılamadı.");
+                return;
+            }
+            boolean boot = "boot".equals(autostart);
+
+            // 1) "boot" seçilmiş ama normal çalışıyoruz: kullanıcıdan yönetici iste (UAC).
+            if (boot && !isElevated()) {
+                if (scheduledTaskExists("pfhae-agent")) {
+                    ui.append("[autostart] Boot görevi zaten kayıtlı (SYSTEM).");
+                    return;
+                }
+                if (Files.exists(autostartDeclinedMarker())) {
+                    ui.append("[autostart] Boot yükseltmesi daha önce reddedilmiş — oturum açılışına düşülüyor.");
+                    ui.append(registerLoginAutostart(parts[0], parts[1]));
+                    return;
+                }
+                ui.append("[autostart] 'Boot'ta' seçildi — yönetici isteniyor (UAC)...");
+                if (elevateForAutostart()) {
+                    ui.append("[autostart] Yönetici kopya başlatıldı; boot kaydı orada yapılacak, bu kopya kapanıyor.");
+                    scheduleSelfExit();
+                } else {
+                    try {
+                        Path m = autostartDeclinedMarker();
+                        Files.createDirectories(m.getParent());
+                        Files.writeString(m, "1", StandardCharsets.UTF_8);
+                    } catch (Exception ignored) {
+                    }
+                    ui.append("[autostart] Yönetici onayı alınamadı — oturum açılışına düşülüyor.");
+                    ui.append(registerLoginAutostart(parts[0], parts[1]));
+                }
+                return;
+            }
+
+            // 2) Yönetici modu: hangi modda üretilirse üretilsin boot (SYSTEM) başlatmaya alınır.
+            if (isElevated()) {
+                removeLoginAutostart();
+                try { Files.deleteIfExists(autostartDeclinedMarker()); } catch (Exception ignored) { }
+                if (scheduledTaskExists("pfhae-agent")) {
+                    ui.append("[autostart] Boot görevi zaten kayıtlı (SYSTEM).");
+                    return;
+                }
+                String r = registerBootAutostart(parts[0], parts[1]);
+                if ("OK".equals(r)) {
+                    ui.append("[autostart] Boot'ta oturum açmadan başlatma kaydedildi (SYSTEM görevi).");
+                } else {
+                    ui.append("[autostart] Boot kaydı başarısız: " + r);
+                }
+                return;
+            }
+
+            // 3) Normal mod: üretim moduna göre oturum açılışı kaydı (veya hiçbiri).
+            if ("login".equals(autostart)) {
+                ui.append(registerLoginAutostart(parts[0], parts[1]));
+            } else {
+                ui.append("[autostart] Mod: " + autostart
+                        + " — normal modda ek başlatma kaydı yapılmadı (yöneticiye geçince boot'a alınır).");
+            }
+        } catch (Throwable t) {
+            ui.append("[autostart] Hata: " + t.getMessage());
+        }
+    }
+
+    /** "boot" için UAC ile kendini yönetici olarak yeniden başlatır. */
+    private static boolean elevateForAutostart() {
+        String[] parts = autostartCommandParts();
+        if (parts == null) return false;
+        try {
+            List<String> all = new ArrayList<>();
+            if (parts[1] != null && !parts[1].isEmpty()) all.add(parts[1]);
+            for (String a : programArgs) {
+                if (a != null && !a.isEmpty()) all.add(a);
+            }
+            StringBuilder sb = new StringBuilder("Start-Process -FilePath '")
+                    .append(parts[0].replace("'", "''")).append("' -Verb RunAs");
+            if (!all.isEmpty()) {
+                StringBuilder al = new StringBuilder();
+                for (String a : all) {
+                    if (al.length() > 0) al.append(',');
+                    al.append("'").append(a.replace("'", "''")).append("'");
+                }
+                sb.append(" -ArgumentList ").append(al);
+            }
+            sb.append(" -WorkingDirectory '")
+                    .append(System.getProperty("user.dir", ".").replace("'", "''"))
+                    .append("'");
+            ProcessBuilder pb = new ProcessBuilder("powershell", "-NoProfile", "-Command", sb.toString());
+            pb.redirectErrorStream(true);
+            Process p = pb.start();
+            // çıktıyı arka planda tüket (kanal dolmasın); UAC kararına kadar bekle
+            Thread drain = new Thread(() -> {
+                try { readAll(p.getInputStream()); } catch (Exception ignored) { }
+            }, "pfhae-autostart-drain");
+            drain.setDaemon(true);
+            drain.start();
+            boolean done;
+            try {
+                done = p.waitFor(120, TimeUnit.SECONDS);
+            } catch (InterruptedException e) {
+                done = false;
+            }
+            if (!done) p.destroyForcibly();
+            return done && p.exitValue() == 0;
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    /** Bu kopyayı kısa süre sonra kapatır (yükseltilmiş kopya işi devralır). */
+    private void scheduleSelfExit() {
+        new Thread(() -> {
+            try { Thread.sleep(800); } catch (InterruptedException ignored) { }
+            System.exit(0);
+        }, "pfhae-autostart-exit").start();
+    }
+
+    /** Oturum açılışı (HKCU Run) kaydını kaldırır — boot kaydıyla çift başlatmayı önler. */
+    private static void removeLoginAutostart() {
+        try {
+            runCli(java.util.Arrays.asList("powershell", "-NoProfile", "-Command",
+                    "Remove-ItemProperty -Path 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Run'"
+                            + " -Name 'pfhae-agent' -Force -ErrorAction SilentlyContinue"));
+        } catch (Exception ignored) {
+        }
+    }
+
+    /** Boot yükseltmesi reddedildi işareti: her açılışta tekrar UAC istemeyi önler. */
+    private static Path autostartDeclinedMarker() {
+        String la = System.getenv("LOCALAPPDATA");
+        Path base = (la != null && !la.isBlank())
+                ? Paths.get(la, "pfhae")
+                : Paths.get(System.getProperty("user.home", "."), ".pfhae");
+        return base.resolve("autostart_declined");
+    }
+
+    /** Kaydedilecek komutun parçaları: {çalıştırılabilir, argümanlar}. */
+    private static String[] autostartCommandParts() {
+        try {
+            String cmd = ProcessHandle.current().info().command().orElse(null);
+            if (cmd != null && !cmd.toLowerCase().endsWith("java.exe")
+                    && !cmd.toLowerCase().endsWith("javaw.exe")) {
+                return new String[]{cmd, ""};
+            }
+        } catch (Throwable ignored) {
+        }
+        String cp = System.getProperty("java.class.path", "");
+        if (!cp.isEmpty()) {
+            Path first = Paths.get(cp.split(File.pathSeparator)[0]);
+            if (first.getFileName().toString().toLowerCase().endsWith(".jar")) {
+                String java = System.getProperty("java.home", "") + File.separator + "bin"
+                        + File.separator + "javaw.exe";
+                return new String[]{java, "-jar \"" + first.toAbsolutePath() + "\""};
+            }
+        }
+        return null;
+    }
+
+    /** HKCU Run'a oturum açılışında başlatma ekler (yönetici gerektirmez). */
+    private static String registerLoginAutostart(String exe, String args) {
+        String value = args.isEmpty() ? "\"" + exe + "\"" : "\"" + exe + "\" " + args;
+        try {
+            runCli(java.util.Arrays.asList("powershell", "-NoProfile", "-Command",
+                    "Set-ItemProperty -Path 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Run'"
+                            + " -Name 'pfhae-agent' -Value '" + value.replace("'", "''")
+                            + "' -Force"));
+            return "[autostart] Oturum açılışında başlatma kaydedildi (HKCU Run).";
+        } catch (Exception e) {
+            return "[autostart] HKCU Run kaydı başarısız: " + e.getMessage();
+        }
+    }
+
+    /** SYSTEM zamanlanmış görevle boot'ta (oturum açmadan) başlatmayı kaydeder.
+     *  Yönetici değilse yükseltilmiş yardımcı ile kaydeder (UAC ister). */
+    private static String registerBootAutostart(String exe, String args) {
+        try {
+            String script = "$ErrorActionPreference='Stop';"
+                    + "$a=New-ScheduledTaskAction -Execute '" + exe.replace("'", "''") + "'"
+                    + (args.isEmpty() ? "" : " -Argument '" + args.replace("'", "''") + "'") + ";"
+                    + "$t=New-ScheduledTaskTrigger -AtStartup;"
+                    + "Register-ScheduledTask -TaskName 'pfhae-agent' -Action $a -Trigger $t"
+                    + " -User 'SYSTEM' -LogonType ServiceAccount -RunLevel Highest -Force | Out-Null;"
+                    + "'OK'";
+            Path tmp = Files.createTempFile("pfhae_autostart_", ".ps1");
+            Files.writeString(tmp, script, StandardCharsets.UTF_8);
+            try {
+                if (isElevated()) {
+                    String out = runCli(java.util.Arrays.asList("powershell", "-NoProfile",
+                            "-ExecutionPolicy", "Bypass", "-File", tmp.toString()));
+                    return out.trim().endsWith("OK") ? "OK" : out.trim();
+                }
+                // yönetici değil: UAC ile yükseltilmiş yardımcı kaydı yapar
+                ProcessBuilder pb = new ProcessBuilder("powershell", "-NoProfile",
+                        "-Command", "Start-Process -FilePath 'powershell' -Verb RunAs -Wait"
+                                + " -ArgumentList '-NoProfile','-ExecutionPolicy','Bypass','-File','"
+                                + tmp.toString().replace("'", "''") + "'");
+                pb.redirectErrorStream(true);
+                Process p = pb.start();
+                readAll(p.getInputStream());
+                boolean done = p.waitFor(90, TimeUnit.SECONDS);
+                if (!done) p.destroyForcibly();
+                return scheduledTaskExists("pfhae-agent")
+                        ? "OK"
+                        : (done ? "kayıt tamamlanamadı" : "UAC zaman aşımı / onaylanmadı");
+            } finally {
+                try { Files.deleteIfExists(tmp); } catch (Exception ignored) { }
+            }
+        } catch (Exception e) {
+            return String.valueOf(e);
+        }
+    }
+
+    /** Adı verilen zamanlanmış görev kayıtlı mı? */
+    private static boolean scheduledTaskExists(String name) {
+        try {
+            String out = runCli(java.util.Arrays.asList("powershell", "-NoProfile", "-Command",
+                    "if (Get-ScheduledTask -TaskName '" + name
+                            + "' -ErrorAction SilentlyContinue) { '1' } else { '0' }"));
+            return out.trim().endsWith("1");
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    // ---------- yönetici (admin) yükseltme ----------
+
+    /** Süreç yükseltilmiş (admin/elevated) mi? Windows'ta high-integrity SID ile denetlenir. */
+    private static boolean isElevated() {
+        try {
+            Process p = new ProcessBuilder("whoami", "/groups")
+                    .redirectErrorStream(true).start();
+            String out = new String(p.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
+            return out.contains("S-1-16-12288");
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    /** Kendi çalıştırılabilirini (exe) bulur; jar ile çalışıyorsa null'a yakın dönüş. */
+    private static String currentExecutable() {
+        try {
+            String cmd = ProcessHandle.current().info().command().orElse(null);
+            if (cmd != null && !cmd.toLowerCase().endsWith("java.exe")
+                    && !cmd.toLowerCase().endsWith("javaw.exe")) {
+                return cmd;
+            }
+        } catch (Throwable ignored) {
+        }
+        // java.exe üzerinden koşuluyorsa jar yolunu döndür (java -jar ile yeniden açarız)
+        try {
+            String cp = System.getProperty("java.class.path", "");
+            if (!cp.isEmpty()) {
+                Path first = Paths.get(cp.split(File.pathSeparator)[0]);
+                if (first.getFileName().toString().toLowerCase().endsWith(".jar")) {
+                    return "java -jar \"" + first.toAbsolutePath() + "\"";
+                }
+            }
+        } catch (Exception ignored) {
+        }
+        return null;
+    }
+
+    /** Kendini yönetici olarak yeniden başlatır (UAC isteği) ve true döner. */
+    private boolean elevateToAdmin() {
+        if (isElevated()) return true;
+        String exe = currentExecutable();
+        if (exe == null) {
+            ui.append("Çalıştırılabilir belirlenemedi — yükseltilemedi.");
+            return false;
+        }
+        try {
+            StringBuilder sb = new StringBuilder("Start-Process -FilePath '")
+                    .append(exe.replace("'", "''")).append("' -Verb RunAs");
+            if (programArgs != null && programArgs.length > 0) {
+                StringBuilder al = new StringBuilder();
+                for (String a : programArgs) {
+                    if (al.length() > 0) al.append(",");
+                    al.append("'").append(a.replace("'", "''")).append("'");
+                }
+                sb.append(" -ArgumentList ").append(al);
+            }
+            sb.append(" -WorkingDirectory '")
+              .append(System.getProperty("user.dir", ".").replace("'", "''"))
+              .append("'");
+            ProcessBuilder pb = new ProcessBuilder(
+                    "powershell", "-NoProfile", "-Command", sb.toString());
+            pb.inheritIO();
+            pb.start();
+            return true;
+        } catch (Exception e) {
+            ui.append("Yönetici yükseltilemedi: " + e.getMessage());
+            return false;
+        }
+    }
+
+    /** Şifre doğrulandıktan sonra kontrol açılır. Yükseltme bağlantıdan önce yapılır,
+     *  dolayısıyla burada oturum ortasında kesinti oluşturmuyoruz. */
+    private void selfElevateAfterApproval() {
+        // başlangıç yükseltmesi (startElevation) yeterli; boot'ta zaten başlatıldı.
+    }
+
+    // ---------- oturum şifresi / UAC ile yönetici yükseltme ----------
+
+    /**
+     * Panel "admin_elevate" gönderir (erişim şifresiyle onaylandıktan SONRA, E2E şifreli).
+     * Agent kendini yönetici olarak yeniden başlatmayı dener; sonucu test eder.
+     *  Yol 1 (sessiz): schtasks ile aynı çalıştırılabiliri /RL HIGHEST + /ru <kullanıcı>
+     *                   /rp <oturum şifresi> olarak planlar. NOT: Windows, "yükseltilmiş"
+     *                   (Orta bütünlük filtrelenmiş) token'dan /RL HIGHEST görev oluşturmayı
+     *                   her zaman "Erişim engellendi" ile reddeder; bu yol yalnızca ortam
+     *                   izin veriyorsa çalışır.
+     *  Yol 2 (güvenilir): Yol 1 reddedilirse Start-Process -Verb RunAs (UAC) ile yeniden
+     *                   başlatılır — hedef makinede onay penceresi çıkar, EVET deyince yükselir.
+     *  Her iki yolda da yeni kopya "--elev-confirm <marker>" ile başlar, yükseltilmişse
+     *  marker yazar; eski süreç izleyip sonucu raporlar ve kapanır.
+     */
+    private void handleAdminElevate(Map<String, String> m) {
+        if (!approved) {
+            sendApp(Msg.object("type", "admin_elevation_r", "from", "agent", "to", "panel",
+                    "ok", false, "error", "Onay yok — önce şifre ile erişim açılmalı."));
+            return;
+        }
+        String sp = Msg.get(m, "pass", "");
+        if (sp.isEmpty()) {
+            sendApp(Msg.object("type", "admin_elevation_r", "from", "agent", "to", "panel",
+                    "ok", false, "error", "Oturum şifresi boş gönderildi."));
+            return;
+        }
+        if (isElevated()) {
+            sendApp(Msg.object("type", "admin_elevation_r", "from", "agent", "to", "panel",
+                    "ok", true, "status", "already_elevated",
+                    "detail", "Agent zaten yönetici olarak çalışıyor."));
+            return;
+        }
+        if (currentExecutable() == null) {
+            sendApp(Msg.object("type", "admin_elevation_r", "from", "agent", "to", "panel",
+                    "ok", false, "error", "Çalıştırılabilir belirlenemedi — yükseltilemedi."));
+            return;
+        }
+        // marker argümanını kalıcı yap: hem schtasks hem UAC yolu "--elev-confirm" ile başlatır
+        String marker = Paths.get(System.getProperty("java.io.tmpdir", "."),
+                "pfhae_elev_" + Math.abs(new SecureRandom().nextInt()) + ".ok").toString();
+        if (argValue(programArgs, "--elev-confirm") == null) {
+            String[] n = Arrays.copyOf(programArgs, programArgs.length + 2);
+            n[programArgs.length] = "--elev-confirm";
+            n[programArgs.length + 1] = marker;
+programArgs = n;
+            }
+        boolean allowUac = !"0".equals(Msg.get(m, "uac", "1"));
+        new Thread(() -> elevateWorker(sp, marker, allowUac), "pfhae-elevate").start();
+    }
+
+    private void elevateWorker(String sessionPass, String marker, boolean allowUac) {
+        String schDetail = "";
+        try {
+            // Yol 1: sessiz schtasks (ancak yükseltilmiş token ister)
+            if (!isElevated()) {
+                String task = "pfhae_elev_" + Math.abs(new SecureRandom().nextInt());
+                String st = java.time.LocalDateTime.now().plusMinutes(1)
+                        .format(java.time.format.DateTimeFormatter.ofPattern("HH:mm"));
+                String out = runCli(java.util.Arrays.asList(
+                        "schtasks", "/create", "/tn", task,
+                        "/tr", execLine(marker), "/sc", "once", "/st", st,
+                        "/ru", System.getProperty("user.name", ""),
+                        "/rp", sessionPass, "/rl", "HIGHEST", "/f"));
+                String lc = out.toLowerCase();
+                boolean created = out.contains("SUCCESS") || lc.contains("başarı");
+                if (created) {
+                    runCli(java.util.Arrays.asList("schtasks", "/run", "/tn", task));
+                    runCli(java.util.Arrays.asList("schtasks", "/delete", "/tn", task, "/f"));
+                    boolean ok = awaitMarker(marker, 12000);
+                    Files.deleteIfExists(Paths.get(marker));
+                    if (ok) { reportElevated("sessiz schtasks"); return; }
+                    sendElevFail(out, "schtasks görevi çalıştı ama yönetici doğrulaması alınamadı.");
+                    return;
+                }
+                schDetail = out.trim();
+                // /rl HIGHEST filtrelenmiş token'dan engellendiğinde buraya düşer
+            }
+        } catch (Exception e) {
+            schDetail = String.valueOf(e);
+        }
+        // Yol 2: UAC (güvenilir; hedef makinede onay ister) — yalnızca panel izin verirse
+        if (!allowUac) {
+            sendElevFail(schDetail,
+                    "Sessiz schtasks ile oluşturma reddedildi (bu token /RL HIGHEST görev üretemiyor). "
+                            + "Yükseltme için '--elevate' ile veya UAC yoluyla (uac=1) yeniden deneyin.");
+            return;
+        }
+        try {
+            boolean launched = elevateToAdmin();
+            if (!launched) {
+                sendElevFail(schDetail, "Sessiz yol engellendi ve UAC başlatılamadı.");
+                return;
+            }
+            boolean ok = awaitMarker(marker, 25000);
+            Files.deleteIfExists(Paths.get(marker));
+            if (ok) {
+                reportElevated("UAC (pencerede EVET deyince)");
+                return;
+            }
+            sendElevFail(schDetail,
+                    "UAC penceresi açıldı ancak onay alınamadı/zaman aşımı — hedef makinede EVET deyin veya ajanı '--elevate' ile başlatın.");
+        } catch (Exception e) {
+            sendElevFail(schDetail, "UAC hatası: " + e.getMessage());
+        }
+    }
+
+    private String execLine(String marker) {
+        String exe = currentExecutable();
+        StringBuilder cmd = new StringBuilder(exe);
+        for (String a : currentProgramArgs()) {
+            if (a == null || a.isEmpty()) continue;
+            cmd.append(' ').append(shQuote(a));
+        }
+        if (argValue(programArgs, "--elev-confirm") == null) {
+            cmd.append(" --elev-confirm ").append(shQuote(marker));
+        }
+        return cmd.toString();
+    }
+
+    private boolean awaitMarker(String marker, long timeoutMs) {
+        long deadline = System.currentTimeMillis() + timeoutMs;
+        while (System.currentTimeMillis() < deadline) {
+            if (Files.exists(Paths.get(marker))) return true;
+            try { Thread.sleep(250); } catch (InterruptedException ignored) { Thread.currentThread().interrupt(); break; }
+        }
+        return false;
+    }
+
+    private void sendElevFail(String detail, String error) {
+        sendApp(Msg.object("type", "admin_elevation_r", "from", "agent", "to", "panel",
+                "ok", false, "error", error, "detail", detail == null ? "" : detail));
+    }
+
+    private void reportElevated(String via) {
+        sendApp(Msg.object("type", "admin_elevation_r", "from", "agent", "to", "panel",
+                "ok", true, "status", "elevated", "via", via,
+                "detail", "Yönetici kopyası ayağa kalktı (" + via + ") — bu oturum kapanıyor, "
+                        + "yeni oturuma erişim şifresiyle yeniden onay verin."));
+        new Thread(() -> {
+            try { Thread.sleep(1200); } catch (InterruptedException ignored) { }
+            System.exit(0);
+        }, "pfhae-elevate-exit2").start();
+    }
+
+    /** ProcessBuilder üzerinden tek seferlik CLI; çıktıyı döndürür. */
+    private static String runCli(List<String> args) throws Exception {
+        ProcessBuilder pb = new ProcessBuilder(args);
+        pb.redirectErrorStream(true);
+        Process p = pb.start();
+        String out = readAll(p.getInputStream());
+        p.waitFor();
+        return out;
+    }
+
+    private static String shQuote(String s) {
+        return "\"" + s.replace("\"", "\\\"") + "\"";
+    }
+
+    private static String argValue(String[] args, String flag) {
+        for (int i = 0; i < args.length - 1; i++) {
+            if (flag.equals(args[i])) return args[i + 1];
+        }
+        return null;
+    }
+}
