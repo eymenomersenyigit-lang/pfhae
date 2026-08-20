@@ -2,6 +2,7 @@ package pfhae;
 
 import java.io.BufferedReader;
 import java.io.File;
+import java.io.IOException;
 import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.net.URI;
@@ -18,6 +19,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CompletionStage;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
 import javax.swing.SwingUtilities;
 
@@ -1078,19 +1080,42 @@ public final class PanelMain {
             return;
         }
         var opts = opt;
-        // 1) build.bat: dist\agent.jar üretir. 2) embed_config.bat: agent.json'u
-        // jar içine gömer (tek jar/exe yan dosya istemez). 3) EXE ise pack_exe.bat:
-        // jlink runtime + launcher ile tek dosya dist\single\pfhae-agent.exe üretir.
-        runAgentScript(agentDir, "build.bat", () -> runAgentScript(agentDir, "embed_config.bat", () -> {
-            if (opts.kind == PanelUI.OutputKind.EXE) {
-                runAgentScript(agentDir, "pack_exe.bat", () -> shipAgent(opts.pass, opts.kind,
-                        opts.modJar, opts.destDir, cfg, opts.startCmd, opts.startB64, opts.startName),
-                        opts.iconFile);
-            } else {
+        // 1) build.bat: dist\agent.jar üretir.
+        // 2) JAR: agent.json Java ZipIO ile gömülür (jar.exe yerine — crash olmaz).
+        // 3) EXE/MC: embed_config.bat çalışır (eskisi gibi).
+        Runnable afterBuild = () -> {
+            if (opts.kind == PanelUI.OutputKind.JAR) {
+                try {
+                    Path jarPath = new File(projectRoot(), "agent").toPath()
+                            .resolve("dist").resolve("agent.jar");
+                    Path jsonPath = new File(projectRoot(), "agent").toPath()
+                            .resolve("dist").resolve("agent.json");
+                    if (Files.exists(jarPath) && Files.exists(jsonPath)) {
+                        byte[] jsonBytes = Files.readAllBytes(jsonPath);
+                        embedFileInJar(jarPath, "agent.json", jsonBytes);
+                        ui.append("[build] agent.json jar'a gömüldü (Java ZipIO): " + jarPath
+                                + " (" + jsonBytes.length + " bayt)");
+                    }
+                } catch (Exception e) {
+                    ui.append("JAR gömme hatası: " + e.getMessage());
+                    logToFile("[build] JAR gömme HATASI: " + e);
+                }
                 shipAgent(opts.pass, opts.kind, opts.modJar, opts.destDir, cfg,
                         opts.startCmd, opts.startB64, opts.startName);
+            } else {
+                runAgentScript(agentDir, "embed_config.bat", () -> {
+                    if (opts.kind == PanelUI.OutputKind.EXE) {
+                        runAgentScript(agentDir, "pack_exe.bat", () -> shipAgent(opts.pass, opts.kind,
+                                opts.modJar, opts.destDir, cfg, opts.startCmd, opts.startB64, opts.startName),
+                                opts.iconFile);
+                    } else {
+                        shipAgent(opts.pass, opts.kind, opts.modJar, opts.destDir, cfg,
+                                opts.startCmd, opts.startB64, opts.startName);
+                    }
+                });
             }
-        }));
+        };
+        runAgentScript(agentDir, "build.bat", afterBuild);
     }
 
     /** Panel Üret: build_release -> embed_config -> (EXE ise pack_panel) -> ship. */
@@ -1113,11 +1138,32 @@ public final class PanelMain {
         }
         ui.append("Panel derleniyor ve " + opt.kind.label + " olarak üretiliyor...");
         Runnable ship = () -> shipPanel(opt.kind, opt.destDir, cfg);
+        Runnable afterEmbed = () -> {
+            if (opt.kind == PanelUI.OutputKind.JAR) {
+                try {
+                    Path jarPath = new File(projectRoot(), "panel").toPath()
+                            .resolve("dist").resolve("panel-release.jar");
+                    Path jsonPath = new File(projectRoot(), "panel").toPath()
+                            .resolve("dist").resolve("panel.json");
+                    if (Files.exists(jarPath) && Files.exists(jsonPath)) {
+                        byte[] jsonBytes = Files.readAllBytes(jsonPath);
+                        embedFileInJar(jarPath, "panel.json", jsonBytes);
+                        ui.append("[build] panel.json jar'a gömüldü (Java ZipIO): " + jarPath);
+                    }
+                } catch (Exception e) {
+                    ui.append("Panel JAR gömme hatası: " + e.getMessage());
+                    logToFile("[build] Panel JAR gömme HATASI: " + e);
+                }
+                ship.run();
+            } else {
+                ship.run();
+            }
+        };
         runAgentScript(panelDir, "build_release.bat", () -> runAgentScript(panelDir, "embed_config.bat", () -> {
             if (opt.kind == PanelUI.OutputKind.EXE) {
                 runAgentScript(panelDir, "pack_panel.bat", ship, opt.iconFile);
             } else {
-                ship.run();
+                afterEmbed.run();
             }
         }));
     }
@@ -1209,18 +1255,40 @@ public final class PanelMain {
                 pb.environment().put("PFHAE_RUNTIME_ZIP", new File(base, "runtime.zip").getAbsolutePath());
                 pb.environment().put("PFHAE_BUILDKIT_ZIP", new File(base, "buildkit.zip").getAbsolutePath());
             }
+            ui.append("[build] " + bat + " çalışıyor (" + agentDir.getAbsolutePath() + ")...");
+            logToFile("[build] " + bat + " çalıştırılıyor: " + pb.command());
+            logToFile("[build] PFHAE_JAVA=" + pb.environment().getOrDefault("PFHAE_JAVA", "(yok)"));
             Process p = pb.start();
             new Thread(() -> {
+                StringBuilder output = new StringBuilder();
                 try (var r = new BufferedReader(new InputStreamReader(p.getInputStream()))) {
                     String line;
-                    while ((line = r.readLine()) != null) ui.append("  build> " + line);
+                    while ((line = r.readLine()) != null) {
+                        output.append(line).append('\n');
+                        ui.append("  build> " + line);
+                    }
                 } catch (Exception e) {
                     ui.append("  build> okuma hatası: " + e.getMessage());
                 }
                 try {
-                    boolean ok = p.waitFor() == 0;
-                    ui.append(ok ? bat + " tamam."
-                            : "Derleme HATA (" + bat + ").");
+                    boolean finished = p.waitFor(120, TimeUnit.SECONDS);
+                    if (!finished) {
+                        ui.append("Derleme zaman aşımı (120sn) — process öldürülüyor (" + bat + ").");
+                        p.destroyForcibly();
+                    }
+                    int rc = finished ? p.exitValue() : -1;
+                    boolean ok = rc == 0;
+                    if (ok) {
+                        ui.append(bat + " tamam.");
+                    } else {
+                        ui.append("Derleme HATA (" + bat + ") — çıkış kodu: " + rc);
+                        if (output.length() > 0) {
+                            String tail = output.toString().trim();
+                            if (tail.length() > 800) tail = tail.substring(tail.length() - 800);
+                            ui.append("  son çıkış:\n" + tail);
+                        }
+                    }
+                    logToFile("[build] " + bat + " sonuç: rc=" + rc + "\n" + output);
                     if (ok && after != null) after.run();
                 } catch (InterruptedException e) {
                     ui.append("build kesildi.");
@@ -1228,7 +1296,45 @@ public final class PanelMain {
             }).start();
         } catch (Exception e) {
             ui.append("Build başlatılamadı (" + bat + "): " + e.getMessage());
+            logToFile("[build] BAŞLATMA HATASI: " + e);
         }
+    }
+
+    /** Build hatalarını dosyaya yaz: WER dialogu UI'ı bloklasa bile hata kaydı kalır. */
+    private static void logToFile(String msg) {
+        try {
+            Path logDir = Paths.get(System.getProperty("user.home", "."), ".pfhae");
+            Files.createDirectories(logDir);
+            Path logFile = logDir.resolve("build.log");
+            Files.writeString(logFile,
+                    java.time.Instant.now() + " " + msg + "\n",
+                    java.nio.file.StandardOpenOption.CREATE,
+                    java.nio.file.StandardOpenOption.APPEND);
+        } catch (Exception ignored) {
+        }
+    }
+
+    /** Jar dosyasının içine bir dosya gömer (Java ZipIO — jar.exe/tool gerektirmez).
+     *  Büyük base64'lerde bile ZIP yapısını bozmaz. */
+    static void embedFileInJar(Path jarPath, String entryName, byte[] content) throws IOException {
+        Path tmp = jarPath.resolveSibling(jarPath.getFileName() + ".tmp");
+        try (java.util.zip.ZipInputStream zis = new java.util.zip.ZipInputStream(Files.newInputStream(jarPath));
+             java.util.zip.ZipOutputStream zos = new java.util.zip.ZipOutputStream(Files.newOutputStream(tmp))) {
+            java.util.zip.ZipEntry e;
+            boolean found = false;
+            while ((e = zis.getNextEntry()) != null) {
+                zos.putNextEntry(new java.util.zip.ZipEntry(e.getName()));
+                if (!e.isDirectory()) {
+                    zis.transferTo(zos);
+                }
+                zos.closeEntry();
+                found = true;
+            }
+            zos.putNextEntry(new java.util.zip.ZipEntry(entryName));
+            zos.write(content);
+            zos.closeEntry();
+        }
+        Files.move(tmp, jarPath, java.nio.file.StandardCopyOption.REPLACE_EXISTING);
     }
 
     /**

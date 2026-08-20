@@ -15,7 +15,14 @@ if not exist dist\agent.json (
 )
 
 set JAR=jar
-if not "%PFHAE_JAVA%"=="" set JAR="%PFHAE_JAVA%\bin\jar.exe"
+if not "%PFHAE_JAVA%"=="" (
+  "%PFHAE_JAVA%\bin\jar.exe" --version >nul 2>&1
+  if errorlevel 1 (
+    echo [embed] Gomulu jar calismadi, system jar kullanilacak...
+  ) else (
+    set JAR="%PFHAE_JAVA%\bin\jar.exe"
+  )
+)
 
 %JAR% uf dist\agent.jar -C dist agent.json
 if errorlevel 1 (

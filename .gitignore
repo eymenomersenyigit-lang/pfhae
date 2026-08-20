@@ -4,6 +4,8 @@
 */exe/
 *.class
 *.jar
+*/bin/
+*/obj/
 
 # Runtime sandbox / downloads
 agent/sandbox/

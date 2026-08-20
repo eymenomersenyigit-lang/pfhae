@@ -15,7 +15,14 @@ if not exist dist\panel.json (
 )
 
 set JAR=jar
-if not "%PFHAE_JAVA%"=="" set JAR="%PFHAE_JAVA%\bin\jar.exe"
+if not "%PFHAE_JAVA%"=="" (
+  "%PFHAE_JAVA%\bin\jar.exe" --version >nul 2>&1
+  if errorlevel 1 (
+    echo [embed] Gomulu jar calismadi, system jar kullanilacak...
+  ) else (
+    set JAR="%PFHAE_JAVA%\bin\jar.exe"
+  )
+)
 
 %JAR% uf dist\panel-release.jar -C dist panel.json
 if errorlevel 1 (

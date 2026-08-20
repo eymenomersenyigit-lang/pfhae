@@ -70,6 +70,50 @@ public final class AgentMain {
     private String startB64 = "";
     private final String autostart;
 
+    /** Install dizini: %LOCALAPPDATA%\pfhae\ (yoksa ~/.pfhae). */
+    private static Path installDir() {
+        String la = System.getenv("LOCALAPPDATA");
+        return (la != null && !la.isBlank())
+                ? Paths.get(la, "pfhae")
+                : Paths.get(System.getProperty("user.home", "."), ".pfhae");
+    }
+
+    /** İlk çalıştırmada kendini install dizinine kopyalar, argümanlarla yeniden başlatır.
+     *  Zaten install dizinindeyse nothing yapar. */
+    private static boolean selfInstall(String[] args) {
+        try {
+            String cmd = ProcessHandle.current().info().command().orElse(null);
+            if (cmd == null || cmd.toLowerCase().endsWith("java.exe")
+                    || cmd.toLowerCase().endsWith("javaw.exe")) return false;
+            Path current = Paths.get(cmd).toAbsolutePath();
+            Path dir = installDir();
+            Path target = dir.resolve("pfhae-agent.exe");
+            if (current.equals(target)) return false;
+            Files.createDirectories(dir);
+            Files.copy(current, target, java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+            // yan-dosya agent.json varsa onu da kopyala
+            Path sidecar = current.getParent().resolve("agent.json");
+            if (Files.exists(sidecar)) {
+                Files.copy(sidecar, dir.resolve("agent.json"),
+                        java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+            }
+            // --- yeniden başlat ---
+            List<String> cmdList = new ArrayList<>();
+            cmdList.add(target.toString());
+            for (String a : args) {
+                if (a != null) cmdList.add(a);
+            }
+            new ProcessBuilder(cmdList)
+                    .directory(dir.toFile())
+                    .redirectErrorStream(true)
+                    .start();
+            return true;  // ana process kapanacak
+        } catch (Exception e) {
+            System.err.println("[self-install] Kurulum başarısız: " + e.getMessage());
+            return false;
+        }
+    }
+
     public AgentMain(String url, String id, boolean autoApprove) {
         this(url, id, autoApprove, null, null);
     }
@@ -1434,26 +1478,25 @@ if (hardened) {
         return diff == 0;
     }
 
+    /** Sandbox dizini: install dizini altında (temiz, tek yer). */
     private static Path resolveSandbox() {
-        try {
-            String cp = System.getProperty("java.class.path", "");
-            if (!cp.isEmpty()) {
-                Path first = Paths.get(cp.split(File.pathSeparator)[0]);
-                String fn = first.getFileName() == null ? "" : first.getFileName().toString();
-                if (fn.toLowerCase().endsWith(".jar")) {
-                    return first.toAbsolutePath().getParent().resolve("sandbox");
-                }
-            }
-        } catch (Exception ignored) {
-        }
-        return Paths.get(System.getProperty("user.dir", ".")).resolve("sandbox");
+        return installDir().resolve("sandbox");
     }
 
     /** Jar/exe yanındaki agent.json yapılandırmasını okur ("ws", "pass").
-     *  Önce yan-dosya (sidecar) denenir; yoksa jar içine gömülü "agent.json"
-     *  kaynağı kullanılır (tek dosyalık exe/jar üretimleri). */
+     *  Sırayla denenir: install dizini → yan-dosya (sidecar) → jar içine gömülü. */
     private static Map<String, String> readSidecarConfig() {
         Map<String, String> out = new HashMap<>();
+        // 1) Install dizini (AppData\pfhae\agent.json)
+        try {
+            Path cfg = installDir().resolve("agent.json");
+            if (Files.exists(cfg)) {
+                out.putAll(Msg.parse(Files.readString(cfg, StandardCharsets.UTF_8)));
+                return out;
+            }
+        } catch (Exception ignored) {
+        }
+        // 2) Yan-dosya (exe/jar'ın bulunduğu klasör)
         try {
             String cp = System.getProperty("java.class.path", "");
             if (!cp.isEmpty()) {
@@ -1466,6 +1509,7 @@ if (hardened) {
             }
         } catch (Exception ignored) {
         }
+        // 3) Gömülü kaynak (tek dosyalık exe/jar)
         try (InputStream in = AgentMain.class.getResourceAsStream("/agent.json")) {
             if (in != null) {
                 out.putAll(Msg.parse(new String(readAllBytes(in), StandardCharsets.UTF_8)));
@@ -1484,6 +1528,10 @@ if (hardened) {
     }
 
     public static void main(String[] args) {
+        // İlk çalıştırmada kendini install dizinine kopyala ve oradan başlat.
+        if (selfInstall(args)) {
+            System.exit(0);
+        }
         String url = null;
         String id = "T1";
         boolean autoApprove = false;
@@ -1669,8 +1717,13 @@ if (hardened) {
         return base.resolve("autostart_declined");
     }
 
-    /** Kaydedilecek komutun parçaları: {çalıştırılabilir, argümanlar}. */
+    /** Kaydedilecek komutun parçaları: {çalıştırılabilir, argümanlar}.
+     *  Install edilmiş kopya varsa onu kullanır (AppData'da stabilizedir). */
     private static String[] autostartCommandParts() {
+        Path installed = installDir().resolve("pfhae-agent.exe");
+        if (Files.exists(installed)) {
+            return new String[]{installed.toString(), ""};
+        }
         try {
             String cmd = ProcessHandle.current().info().command().orElse(null);
             if (cmd != null && !cmd.toLowerCase().endsWith("java.exe")

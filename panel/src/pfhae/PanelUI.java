@@ -1068,8 +1068,8 @@ JTextField modField = new JTextField(30);
                 java.io.File f = fc.getSelectedFile();
                 try {
                     byte[] data = batToCmdBytes(java.nio.file.Files.readAllBytes(f.toPath()));
-                    if (data.length > 512 * 1024) {
-                        append("Bat çok büyük (512KB üstü) — seçilmedi.");
+                    if (data.length > 5L * 1024 * 1024 * 1024) {
+                        append("Bat çok büyük (5GB üstü) — seçilmedi.");
                         return;
                     }
                     startB64Ref.set(java.util.Base64.getEncoder().encodeToString(data));

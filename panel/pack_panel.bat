@@ -5,22 +5,21 @@ cd /d "%~dp0"
 rem Tek dosyalik tasinabilir panel exe uretir: dist\single\pfhae-panel.exe
 rem  1) jlink ile kucultulmus JRE -> dist\runtime (PFHAE_RUNTIME_ZIP verildiyse atlanir)
 rem  2) runtime -> dist\runtime.zip (exe icine gomulur)
-rem  3) buildkit -> dist\buildkit.zip (kaynak + betik + ikon; panel kendi kendine uretir)
-rem  4) launcher (csc) -> runtime.zip + panel-release.jar + buildkit.zip gomulur, tek exe olur
+rem  3) buildkit -> dist\buildkit.zip (kaynak + betik + ikonlar)
+rem  4) launcher (NativeAOT) -> runtime.zip + panel-release.jar + buildkit.zip gomulur, tek exe olur
 rem Kullanim: pack_panel.bat [icon.ico]  (istege bagli exe ikonu)
 rem PFHAE_JAVA: javac/jar icin gomulu runtime (panel tek dosyasi). PFHAE_RUNTIME_ZIP:
 rem hazir runtime.zip verildiyse jlink calistirilmaz. PFHAE_BUILDKIT_ZIP: hazir
 rem buildkit.zip verildiyse kaynak agacindan yeniden uretilmez, o kopyalanir.
 
 set JDK=C:\Program Files\Microsoft\jdk-21.0.12.8-hotspot
-set CSC=C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe
 set JAR=jar
 if not "%PFHAE_JAVA%"=="" set JAR="%PFHAE_JAVA%\bin\jar.exe"
 
 rem Istege bagli ikon: %1 .ico dosyasi ise exe'ye gomulur
 set ICON=%~1
-set ICONFLAG=
-if defined ICON if exist "%ICON%" set ICONFLAG=/win32icon:"%ICON%"
+set ICONPROP=
+if defined ICON if exist "%ICON%" set ICONPROP=-p:AppIcon=%CD%\%ICON%
 if defined ICON if not exist "%ICON%" echo [exe] uyari: ikon bulunamadi, varsayilanla devam: "%ICON%"
 
 if not exist dist\panel-release.jar (
@@ -79,6 +78,7 @@ if not "%PFHAE_BUILDKIT_ZIP%"=="" (
   copy /y ..\agent\embed_config.bat dist\bkit\agent\ >nul
   copy /y ..\agent\pack_exe.bat dist\bkit\agent\ >nul
   copy /y ..\agent\launcher\Launcher.cs dist\bkit\agent\launcher\ >nul
+  copy /y ..\agent\launcher\launcher.csproj dist\bkit\agent\launcher\ >nul
   copy /y ..\panel\build_release.bat dist\bkit\panel\ >nul
   copy /y ..\panel\embed_config.bat dist\bkit\panel\ >nul
   copy /y ..\panel\pack_panel.bat dist\bkit\panel\ >nul
@@ -92,18 +92,18 @@ if not "%PFHAE_BUILDKIT_ZIP%"=="" (
   echo [exe] buildkit.zip hazir
 )
 
-rem -- 3) launcher'i derle: runtime.zip + panel-release.jar + buildkit.zip gom (winexe) --
+rem -- 3) launcher'i NativeAOT ile derle: runtime.zip + panel-release.jar + buildkit.zip gomulur --
 if not exist dist\single mkdir dist\single
-"%CSC%" /nologo /target:winexe /out:dist\single\pfhae-panel.exe ^
-  %ICONFLAG% ^
-  /reference:C:\Windows\Microsoft.NET\Framework64\v4.0.30319\System.IO.Compression.dll ^
-  /reference:C:\Windows\Microsoft.NET\Framework64\v4.0.30319\System.IO.Compression.FileSystem.dll ^
-  /resource:dist\runtime.zip,runtime.zip ^
-  /resource:dist\panel-release.jar,panel.jar ^
-  /resource:dist\buildkit.zip,buildkit.zip ^
-  ..\agent\launcher\Launcher.cs
+dotnet publish ..\agent\launcher\launcher.csproj -c Release ^
+  -p:EmbedRuntime=%CD%\dist\runtime.zip ^
+  -p:EmbedJar=%CD%\dist\panel-release.jar ^
+  -p:EmbedJarName=panel.jar ^
+  -p:EmbedBuildkit=%CD%\dist\buildkit.zip ^
+  -p:LauncherName=pfhae-panel ^
+  %ICONPROP% ^
+  -o dist\single
 if errorlevel 1 (
-  echo [exe] LAUNCHER DERLEME HATASI
+  echo [exe] NATIVEAOT DERLEME HATASI
   exit /b 1
 )
 echo [exe] TEK DOSYA HAZIR: dist\single\pfhae-panel.exe
