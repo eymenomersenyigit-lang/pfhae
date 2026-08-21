@@ -878,10 +878,12 @@ if (hardened) {
     private void handleLiveStart(Map<String, String> m) {
         if (!requireControl("live_start")) return;
         if (live) return;
-        liveFps = clampInt(Msg.get(m, "fps", String.valueOf(liveFps)), 5, 30);
-        liveMaxW = clampInt(Msg.get(m, "maxW", String.valueOf(liveMaxW)), 320, 2560);
-        liveQuality = clampFloat(Msg.get(m, "quality", String.valueOf(liveQuality)), 0.3f, 0.95f);
+        liveFps = clampInt(Msg.get(m, "fps", String.valueOf(liveFps)), 5, 60);
+        liveMaxW = clampInt(Msg.get(m, "maxW", String.valueOf(liveMaxW)), 80, 2560);
+        liveQuality = clampFloat(Msg.get(m, "quality", String.valueOf(liveQuality)), 0.05f, 0.95f);
         live = true;
+        liveAdaptW = liveMaxW;
+        liveAdaptQuality = liveQuality;
         liveThread = new Thread(this::liveLoop, "pfhae-live");
         liveThread.setDaemon(true);
         liveThread.start();
@@ -892,16 +894,25 @@ if (hardened) {
     private void handleLiveAdjust(Map<String, String> m) {
         if (!requireControl("live_adjust")) return;
         synchronized (this) {
-            liveFps = clampInt(Msg.get(m, "fps", String.valueOf(liveFps)), 5, 30);
-            liveMaxW = clampInt(Msg.get(m, "maxW", String.valueOf(liveMaxW)), 320, 2560);
-            liveQuality = clampFloat(Msg.get(m, "quality", String.valueOf(liveQuality)), 0.3f, 0.95f);
+            liveFps = clampInt(Msg.get(m, "fps", String.valueOf(liveFps)), 5, 60);
+            liveMaxW = clampInt(Msg.get(m, "maxW", String.valueOf(liveMaxW)), 80, 2560);
+            liveQuality = clampFloat(Msg.get(m, "quality", String.valueOf(liveQuality)), 0.05f, 0.95f);
+            liveAdaptW = liveMaxW;
+            liveAdaptQuality = liveQuality;
         }
         sendApp(Msg.object("type", "live_adjust_ack", "from", "agent", "to", "panel",
                 "ok", true, "fps", liveFps, "maxW", liveMaxW, "quality", liveQuality));
         ui.append("Canlı ayar: " + liveFps + "fps, maxW=" + liveMaxW + ", kalite=" + liveQuality);
     }
 
+    private volatile int liveAdaptW = 0;
+    private volatile float liveAdaptQuality = 0f;
+
     private void liveLoop() {
+        synchronized (this) {
+            liveAdaptW = liveMaxW;
+            liveAdaptQuality = liveQuality;
+        }
         while (live) {
             int fps;
             int maxW;
@@ -912,10 +923,13 @@ if (hardened) {
                 quality = liveQuality;
             }
             long frameMs = 1000L / fps;
-            int curMaxW = maxW;
+            if (liveAdaptW <= 0 || liveAdaptW > maxW) liveAdaptW = maxW;
+            if (liveAdaptQuality <= 0) liveAdaptQuality = quality;
+            int curMaxW = liveAdaptW;
+            float curQuality = liveAdaptQuality;
             long t0 = System.currentTimeMillis();
             try {
-                InputController.Shot shot = input.screenshotLive(monitorIndex, curMaxW, quality);
+                InputController.Shot shot = input.screenshotLive(monitorIndex, curMaxW, curQuality);
                 sendApp(Msg.object("type", "screen_stream", "from", "agent", "to", "panel",
                         "ok", true, "sw", InputController.monitorWidth(monitorIndex), "sh", InputController.monitorHeight(monitorIndex),
                         "monitor", monitorIndex, "blank", shot.blank, "fps", fps,
@@ -924,14 +938,19 @@ if (hardened) {
                 if (live) ui.append("canlı kare hatası: " + e.getMessage());
             }
             long dt = System.currentTimeMillis() - t0;
-            // Uyarlanabilir çözünürlük: hedef kare süresi aşılırsa küçült,
-            // bol zaman kalıyorsa yeniden büyüt.
-            int floor = Math.max(320, maxW / 3);
-            if (dt > frameMs && curMaxW > floor) {
-                curMaxW = Math.max(floor, (int) (curMaxW * 0.85));
+            int floor = Math.max(80, maxW / 10);
+            if (dt > frameMs) {
+                if (curMaxW > floor) {
+                    curMaxW = Math.max(floor, (int) (curMaxW * 0.75));
+                } else if (curQuality > 0.05f) {
+                    curQuality = Math.max(0.05f, curQuality * 0.7f);
+                }
             } else if (dt < frameMs / 2 && curMaxW < maxW) {
-                curMaxW = Math.min(maxW, (int) (curMaxW * 1.1));
+                curMaxW = Math.min(maxW, (int) (curMaxW * 1.15));
+                if (curQuality < quality) curQuality = Math.min(quality, curQuality * 1.1f);
             }
+            liveAdaptW = curMaxW;
+            liveAdaptQuality = curQuality;
             long wait = frameMs - dt;
             if (wait > 0) {
                 try {
@@ -948,9 +967,15 @@ if (hardened) {
         live = false;
         if (liveThread != null) liveThread.interrupt();
         liveThread = null;
+        boolean wasAudio = audio;
         audio = false;
         audioStream.stop();
         ui.append("Canlı yayın durduruldu.");
+        sendApp(Msg.object("type", "live_stop_ack", "from", "agent", "to", "panel", "ok", true));
+        if (wasAudio) {
+            sendApp(Msg.object("type", "audio_ack", "from", "agent", "to", "panel",
+                    "ok", true, "state", "off"));
+        }
     }
 
     // ---------- piyano (karşı tarafta ses) ----------

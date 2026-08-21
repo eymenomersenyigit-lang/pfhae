@@ -1316,6 +1316,7 @@ JTextField modField = new JTextField(30);
                 liveWindow = null;
             }
             audioPlayer.stop();
+            if (liveBtn != null) liveBtn.setText("Canlı");
         });
     }
 

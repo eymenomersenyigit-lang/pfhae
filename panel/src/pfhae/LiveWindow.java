@@ -20,8 +20,8 @@ private final PanelMain app;
     private final JToggleButton audioBtn = new JToggleButton("Ses: Kapalı");
     private final JToggleButton fitBtn = new JToggleButton("Sığdır: Açık", true);
     private final JToggleButton fullBtn = new JToggleButton("Tam Ekran");
-    private final JComboBox<String> fpsBox = new JComboBox<>(new String[]{"15", "24", "30"});
-    private final JComboBox<String> qualBox = new JComboBox<>(new String[]{"Düşük", "Orta", "Yüksek"});
+    private final JComboBox<String> fpsBox = new JComboBox<>(new String[]{"15", "24", "30", "60"});
+    private final JComboBox<String> qualBox = new JComboBox<>(new String[]{"Çok Düşük", "Düşük", "Orta", "Yüksek"});
     private final JLabel status = new JLabel("  yayın hazır");
     private volatile int screenW = 1, screenH = 1;
     private volatile long lastFrameTs = 0;
@@ -31,7 +31,12 @@ private final PanelMain app;
     public LiveWindow(PanelMain app, String target) {
         super("PFHAE Canlı — hedef: " + target + "  (fare/klavye senkron)");
         this.app = app;
-        setDefaultCloseOperation(JFrame.DISPOSE_ON_CLOSE);
+        setDefaultCloseOperation(JFrame.DO_NOTHING_ON_CLOSE);
+        addWindowListener(new java.awt.event.WindowAdapter() {
+            @Override public void windowClosing(java.awt.event.WindowEvent e) {
+                app.stopLive();
+            }
+        });
         setLayout(new BorderLayout());
 
         JToolBar bar = new JToolBar();
@@ -183,7 +188,7 @@ private final PanelMain app;
         Object f = fpsBox.getSelectedItem();
         Object q = qualBox.getSelectedItem();
         int fps = f instanceof String ? Integer.parseInt(((String) f).trim()) : 24;
-        float quality = "Düşük".equals(q) ? 0.35f : "Yüksek".equals(q) ? 0.85f : 0.6f;
+        float quality = "Çok Düşük".equals(q) ? 0.1f : "Düşük".equals(q) ? 0.35f : "Yüksek".equals(q) ? 0.85f : 0.6f;
         app.adjustLive(fps, 1920, quality);
     }
 
