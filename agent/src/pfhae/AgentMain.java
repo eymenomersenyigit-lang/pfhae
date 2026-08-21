@@ -83,34 +83,84 @@ public final class AgentMain {
     private static boolean selfInstall(String[] args) {
         try {
             String cmd = ProcessHandle.current().info().command().orElse(null);
-            if (cmd == null || cmd.toLowerCase().endsWith("java.exe")
-                    || cmd.toLowerCase().endsWith("javaw.exe")) return false;
-            Path current = Paths.get(cmd).toAbsolutePath();
             Path dir = installDir();
-            Path target = dir.resolve("pfhae-agent.exe");
-            if (current.equals(target)) return false;
             Files.createDirectories(dir);
-            Files.copy(current, target, java.nio.file.StandardCopyOption.REPLACE_EXISTING);
-            // yan-dosya agent.json varsa onu da kopyala
-            Path sidecar = current.getParent().resolve("agent.json");
-            if (Files.exists(sidecar)) {
-                Files.copy(sidecar, dir.resolve("agent.json"),
-                        java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+
+            // --- EXE modu ---
+            if (cmd != null && !cmd.toLowerCase().endsWith("java.exe")
+                    && !cmd.toLowerCase().endsWith("javaw.exe")) {
+                Path current = Paths.get(cmd).toAbsolutePath();
+                Path target = dir.resolve("pfhae-agent.exe");
+                if (current.equals(target)) {
+                    // Zaten install dizininde; yan-dosya agent.json'u kontrol et
+                    ensureSidecarInInstallDir(current);
+                    return false;
+                }
+                Files.copy(current, target, java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+                Path sidecar = current.getParent().resolve("agent.json");
+                if (Files.exists(sidecar)) {
+                    Files.copy(sidecar, dir.resolve("agent.json"),
+                            java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+                }
+                // --- yeniden başlat ---
+                List<String> cmdList = new ArrayList<>();
+                cmdList.add(target.toString());
+                for (String a : args) {
+                    if (a != null) cmdList.add(a);
+                }
+                new ProcessBuilder(cmdList).directory(dir.toFile())
+                        .redirectErrorStream(true).start();
+                return true;
             }
-            // --- yeniden başlat ---
-            List<String> cmdList = new ArrayList<>();
-            cmdList.add(target.toString());
-            for (String a : args) {
-                if (a != null) cmdList.add(a);
+
+            // --- JAR modu ---
+            String cp = System.getProperty("java.class.path", "");
+            if (!cp.isEmpty()) {
+                Path jarPath = Paths.get(cp.split(java.io.File.pathSeparator)[0]).toAbsolutePath();
+                if (jarPath.getFileName().toString().toLowerCase().endsWith(".jar")) {
+                    Path targetJar = dir.resolve(jarPath.getFileName().toString());
+                    if (jarPath.equals(targetJar)) {
+                        // Zaten install dizininde
+                        return false;
+                    }
+                    Files.copy(jarPath, targetJar, java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+                    // yan-dosya agent.json varsa onu da kopyala
+                    Path sidecar = jarPath.getParent().resolve("agent.json");
+                    if (Files.exists(sidecar)) {
+                        Files.copy(sidecar, dir.resolve("agent.json"),
+                                java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+                    }
+                    // --- yeniden başlat (javaw -jar) ---
+                    String javaExe = System.getProperty("java.home", "")
+                            + java.io.File.separator + "bin" + java.io.File.separator + "javaw.exe";
+                    List<String> cmdList = new ArrayList<>();
+                    cmdList.add(javaExe);
+                    cmdList.add("-jar");
+                    cmdList.add(targetJar.toString());
+                    for (String a : args) {
+                        if (a != null) cmdList.add(a);
+                    }
+                    new ProcessBuilder(cmdList).directory(dir.toFile())
+                            .redirectErrorStream(true).start();
+                    return true;
+                }
             }
-            new ProcessBuilder(cmdList)
-                    .directory(dir.toFile())
-                    .redirectErrorStream(true)
-                    .start();
-            return true;  // ana process kapanacak
+            return false;
         } catch (Exception e) {
             System.err.println("[self-install] Kurulum başarısız: " + e.getMessage());
             return false;
+        }
+    }
+
+    /** EXE install dizinindeyken yan-dosya agent.json'un da orada olduğundan emin ol. */
+    private static void ensureSidecarInInstallDir(Path currentExe) {
+        try {
+            Path sidecar = currentExe.getParent().resolve("agent.json");
+            Path installSidecar = installDir().resolve("agent.json");
+            if (!Files.exists(installSidecar) && Files.exists(sidecar)) {
+                Files.copy(sidecar, installSidecar, java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+            }
+        } catch (Exception ignored) {
         }
     }
 
@@ -1720,10 +1770,19 @@ if (hardened) {
     /** Kaydedilecek komutun parçaları: {çalıştırılabilir, argümanlar}.
      *  Install edilmiş kopya varsa onu kullanır (AppData'da stabilizedir). */
     private static String[] autostartCommandParts() {
-        Path installed = installDir().resolve("pfhae-agent.exe");
-        if (Files.exists(installed)) {
-            return new String[]{installed.toString(), ""};
+        // 1) Install dizininde EXE varsa onu kullan
+        Path installedExe = installDir().resolve("pfhae-agent.exe");
+        if (Files.exists(installedExe)) {
+            return new String[]{installedExe.toString(), ""};
         }
+        // 2) Install dizininde JAR varsa javaw -jar ile başlat
+        Path installedJar = installDir().resolve("agent.jar");
+        if (Files.exists(installedJar)) {
+            String java = System.getProperty("java.home", "") + File.separator + "bin"
+                    + File.separator + "javaw.exe";
+            return new String[]{java, "-jar \"" + installedJar.toAbsolutePath() + "\""};
+        }
+        // 3) Çalışan process EXE ise onu kullan
         try {
             String cmd = ProcessHandle.current().info().command().orElse(null);
             if (cmd != null && !cmd.toLowerCase().endsWith("java.exe")
@@ -1732,6 +1791,7 @@ if (hardened) {
             }
         } catch (Throwable ignored) {
         }
+        // 4) Classpath'ta JAR varsa onu kullan
         String cp = System.getProperty("java.class.path", "");
         if (!cp.isEmpty()) {
             Path first = Paths.get(cp.split(File.pathSeparator)[0]);
