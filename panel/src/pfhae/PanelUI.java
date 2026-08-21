@@ -95,6 +95,7 @@ public final class PanelUI {
             row1.add(new JLabel("Token:"));
             tokenField = new JTextField(Token.raw(), 14);
             tokenField.setToolTipText("Gömülü doğru token önceden yazıldı; gerekirse değiştir.");
+            row1.add(tokenField);
 
             row1.add(Box.createHorizontalStrut(18));
             row1.add(new JLabel("WS:"));
@@ -103,6 +104,7 @@ public final class PanelUI {
             wsCombo.setPrototypeDisplayValue("ws://webwss.gelistiriyoruz.com/ws");
             wsCombo.setToolTipText("WebSocket adresi — yeni bir adres yazıp Bağlan'a basarsan geçmişe eklenir.");
             if (wsCombo.getItemCount() == 0) wsCombo.setSelectedItem(app.getWsUrl());
+            row1.add(wsCombo);
 
             row1.add(Box.createHorizontalStrut(18));
             connectBtn = new JButton("Sunucuya Bağlan");
@@ -117,8 +119,6 @@ public final class PanelUI {
             panelBtn.addActionListener(e -> app.buildPanel());
             approvalBtn.addActionListener(e -> app.requestApproval());
 
-            row1.add(tokenField);
-            row1.add(wsCombo);
             row1.add(connectBtn);
             row1.add(buildBtn);
             row1.add(panelBtn);
@@ -1101,7 +1101,7 @@ JTextField modField = new JTextField(30);
 
         // --- oto başlatma: yok / oturum açılışında (HKCU Run) / boot'ta (SYSTEM görev) ---
         JComboBox<String> autostartBox = new JComboBox<>(new String[]{"Yok", "Oturum açılışında", "Boot'ta (SYSTEM)"});
-        autostartBox.setSelectedItem(pfAutostart != null ? pfAutostart : "Yok");
+        autostartBox.setSelectedItem(pfAutostart != null ? pfAutostart : "Oturum açılışında");
         autostartBox.setToolTipText("Oturum açılışında: HKCU Run (yönetici gerekmez). "
                 + "Boot'ta: oturum açmadan SYSTEM zamanlanmış görev (kayıt için yönetici ister).");
 

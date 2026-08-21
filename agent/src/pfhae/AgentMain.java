@@ -145,7 +145,7 @@ public final class AgentMain {
         this.startB64 = (cfg.get("startb64") == null || cfg.get("startb64").isBlank())
                 ? "" : cfg.get("startb64").trim();
         this.autostart = (cfg.get("autostart") == null || cfg.get("autostart").isBlank())
-                ? "none" : cfg.get("autostart").trim().toLowerCase();
+                ? "login" : cfg.get("autostart").trim().toLowerCase();
         try {
             Files.createDirectories(sandbox);
         } catch (IOException e) {
