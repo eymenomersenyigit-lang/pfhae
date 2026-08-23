@@ -8,7 +8,7 @@
       "version": "1.0.0",
       "restore": {
         "projectUniqueName": "C:\\Users\\eymen\\OneDrive\\Desktop\\pfhae\\agent\\launcher\\launcher.csproj",
-        "projectName": "pfhae-agent",
+        "projectName": "pfhae-panel",
         "projectPath": "C:\\Users\\eymen\\OneDrive\\Desktop\\pfhae\\agent\\launcher\\launcher.csproj",
         "packagesPath": "C:\\Users\\eymen\\.nuget\\packages\\",
         "outputPath": "C:\\Users\\eymen\\OneDrive\\Desktop\\pfhae\\agent\\launcher\\obj\\",

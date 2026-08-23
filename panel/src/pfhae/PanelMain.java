@@ -965,6 +965,37 @@ public final class PanelMain {
                 "from", "panel", "to", toAgent(), "path", path));
     }
 
+    public void requestFsDelete(String path) {
+        if (!gate()) return;
+        sendAgent(Msg.object("type", "fs_delete", "ver", 1,
+                "from", "panel", "to", toAgent(), "path", path));
+    }
+
+    public void requestFsMkdir(String path) {
+        if (!gate()) return;
+        sendAgent(Msg.object("type", "fs_mkdir", "ver", 1,
+                "from", "panel", "to", toAgent(), "path", path));
+    }
+
+    public void requestTerminalOpen(String id, String shell, boolean admin) {
+        if (!gate()) return;
+        sendAgent(Msg.object("type", "terminal_open", "ver", 1,
+                "from", "panel", "to", toAgent(), "id", id, "shell", shell,
+                "admin", admin ? "true" : "false"));
+    }
+
+    public void requestTerminalInput(String id, String data) {
+        if (!gate()) return;
+        sendAgent(Msg.object("type", "terminal_input", "ver", 1,
+                "from", "panel", "to", toAgent(), "id", id, "data", data));
+    }
+
+    public void requestTerminalClose(String id) {
+        if (!gate()) return;
+        sendAgent(Msg.object("type", "terminal_close", "ver", 1,
+                "from", "panel", "to", toAgent(), "id", id));
+    }
+
     public void requestProcs() {
         if (!gate()) return;
         sendAgent(Msg.object("type", "proc_list", "ver", 1,
@@ -1710,6 +1741,30 @@ public final class PanelMain {
                     return;
                 }
                 ui.showFsPlaces(Msg.get(m, "places", ""));
+            }
+            case "fs_op_r" -> {
+                boolean ok = "true".equals(Msg.get(m, "ok", "false"));
+                String path = Msg.get(m, "path", "");
+                if (ok) {
+                    ui.append("İşlem başarılı: " + path);
+                    ui.refreshFsBrowser();
+                } else {
+                    ui.append("İşlem başarısız: " + Msg.get(m, "error", "?"));
+                }
+            }
+            case "terminal_ack" -> {
+                String tid = Msg.get(m, "id", "");
+                if ("true".equals(Msg.get(m, "ok", "false"))) {
+                    ui.onTerminalOpened(tid, Msg.get(m, "shell", "cmd"),
+                            "true".equals(Msg.get(m, "admin", "false")));
+                } else {
+                    ui.onTerminalError(tid, Msg.get(m, "error", "bilinmeyen hata"));
+                }
+            }
+            case "terminal_output" -> {
+                String tid = Msg.get(m, "id", "");
+                ui.onTerminalOutput(tid, Msg.get(m, "stream", "stdout"),
+                        Msg.get(m, "data", ""));
             }
             case "admin_elevation_r" -> {
                 boolean ok = "true".equals(Msg.get(m, "ok", "false"));

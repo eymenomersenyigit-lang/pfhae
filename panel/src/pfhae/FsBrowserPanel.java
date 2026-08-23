@@ -39,6 +39,8 @@ public final class FsBrowserPanel extends JPanel {
     private final JButton goBtn = new JButton("Git");
     private final JButton getBtn = new JButton("İndir");
     private final JButton dirSelBtn = new JButton("Geçerli klasöre git");
+    private final JButton newDirBtn = new JButton("Yeni Klasör");
+    private final JButton deleteBtn = new JButton("Sil");
 
     // tablo
     private final DefaultTableModel model =
@@ -96,6 +98,15 @@ public final class FsBrowserPanel extends JPanel {
         dirSelBtn.setEnabled(false);
         dirSelBtn.addActionListener(e -> openSelectedDir());
         bar.add(dirSelBtn);
+        bar.addSeparator();
+        newDirBtn.setToolTipText("Seçili klasörün altına yeni klasör oluştur");
+        newDirBtn.setEnabled(false);
+        newDirBtn.addActionListener(e -> createNewDir());
+        bar.add(newDirBtn);
+        deleteBtn.setToolTipText("Seçili dosya/klasörü sil");
+        deleteBtn.setEnabled(false);
+        deleteBtn.addActionListener(e -> deleteSelected());
+        bar.add(deleteBtn);
 
         JPanel north = new JPanel(new BorderLayout(2, 2));
         north.add(bar, BorderLayout.NORTH);
@@ -193,6 +204,8 @@ public final class FsBrowserPanel extends JPanel {
             getBtn.setEnabled(fileSel);
             boolean dirSel = m >= 0 && m < rows.size() && "D".equals(rows.get(m).type);
             dirSelBtn.setEnabled(dirSel);
+            deleteBtn.setEnabled(m >= 0 && m < rows.size());
+            newDirBtn.setEnabled(dirSel);
         });
 
         JScrollPane tableScroll = new JScrollPane(table);
@@ -266,6 +279,51 @@ public final class FsBrowserPanel extends JPanel {
         if (m >= 0 && m < rows.size() && "D".equals(rows.get(m).type)) navigate(rows.get(m).full);
     }
 
+    public void refreshCurrent() {
+        if (curPath == null || curPath.isEmpty()) requestRefresh();
+        else request(curPath);
+    }
+
+    private void createNewDir() {
+        if (curPath == null || curPath.isEmpty()) {
+            status.setText("Kök dizinde klasör oluşturulamaz");
+            return;
+        }
+        String name = JOptionPane.showInputDialog(this, "Yeni klasör adı:", "Yeni Klasör",
+                JOptionPane.PLAIN_MESSAGE);
+        if (name == null || name.trim().isEmpty()) return;
+        String fullPath = curPath + (curPath.endsWith("\\") ? "" : "\\") + name.trim();
+        app.requestFsMkdir(fullPath);
+        status.setText("klasör oluşturuluyor: " + fullPath);
+    }
+
+    private void createNewDirIn(Row row) {
+        String name = JOptionPane.showInputDialog(this, "Yeni klasör adı:", "Yeni Klasör",
+                JOptionPane.PLAIN_MESSAGE);
+        if (name == null || name.trim().isEmpty()) return;
+        String fullPath = row.full + (row.full.endsWith("\\") ? "" : "\\") + name.trim();
+        app.requestFsMkdir(fullPath);
+        status.setText("klasör oluşturuluyor: " + fullPath);
+    }
+
+    private void deleteSelected() {
+        int m = table.getSelectedRow();
+        m = m < 0 ? -1 : table.convertRowIndexToModel(m);
+        if (m >= 0 && m < rows.size()) deleteRow(rows.get(m));
+    }
+
+    private void deleteRow(Row row) {
+        String typeName = "D".equals(row.type) ? "klasörü" : "dosyası";
+        int ok = JOptionPane.showConfirmDialog(this,
+                "'" + row.name + "' " + typeName + " silmek istediğinize emin misiniz?\n\n"
+                        + "Yol: " + row.full
+                        + ("\nD".equals(row.type) ? "\nTüm içerik silinecek!" : ""),
+                "Silme onayı", JOptionPane.YES_NO_OPTION, JOptionPane.WARNING_MESSAGE);
+        if (ok != JOptionPane.YES_OPTION) return;
+        app.requestFsDelete(row.full);
+        status.setText("siliniyor: " + row.full);
+    }
+
     private void downloadSelected() {
         int m = table.getSelectedRow();
         m = m < 0 ? -1 : table.convertRowIndexToModel(m);
@@ -306,6 +364,15 @@ public final class FsBrowserPanel extends JPanel {
                     .setContents(new StringSelection(row.full), null);
         });
         menu.add(copyPath);
+        menu.addSeparator();
+        if ("D".equals(row.type)) {
+            JMenuItem newDir = new JMenuItem("Bu klasörün altına yeni klasör oluştur...");
+            newDir.addActionListener(e -> createNewDirIn(row));
+            menu.add(newDir);
+        }
+        JMenuItem del = new JMenuItem("Sil...");
+        del.addActionListener(e -> deleteRow(row));
+        menu.add(del);
         menu.addSeparator();
         JMenuItem up = new JMenuItem("Üst klasör");
         up.addActionListener(e -> navigate(parentPath));

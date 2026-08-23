@@ -10,12 +10,12 @@
 using System;
 using System.Reflection;
 
-[assembly: System.Reflection.AssemblyCompanyAttribute("pfhae-agent")]
+[assembly: System.Reflection.AssemblyCompanyAttribute("pfhae-panel")]
 [assembly: System.Reflection.AssemblyConfigurationAttribute("Release")]
 [assembly: System.Reflection.AssemblyFileVersionAttribute("1.0.0.0")]
-[assembly: System.Reflection.AssemblyInformationalVersionAttribute("1.0.0+f5d0cd38a0cdae31644b08958f5a97aaad9685e4")]
-[assembly: System.Reflection.AssemblyProductAttribute("pfhae-agent")]
-[assembly: System.Reflection.AssemblyTitleAttribute("pfhae-agent")]
+[assembly: System.Reflection.AssemblyInformationalVersionAttribute("1.0.0+d9c9a88ed342cbd13a12e988afbd43e9213aeaf1")]
+[assembly: System.Reflection.AssemblyProductAttribute("pfhae-panel")]
+[assembly: System.Reflection.AssemblyTitleAttribute("pfhae-panel")]
 [assembly: System.Reflection.AssemblyVersionAttribute("1.0.0.0")]
 
 // MSBuild WriteCodeFragment sınıfı tarafından oluşturuldu.

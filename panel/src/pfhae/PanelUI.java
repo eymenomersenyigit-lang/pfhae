@@ -66,6 +66,7 @@ public final class PanelUI {
     private JLabel devCount;
     private JButton devEnableBtn, devDisableBtn, devRestartBtn;
     private CameraWindow cameraWindow;
+    private TerminalTab terminalTab;
     private boolean fsLoadedOnce, taskLoadedOnce, devLoadedOnce;
 
     // Faz 7: canlı ses çalar
@@ -82,7 +83,15 @@ public final class PanelUI {
     public void buildAndShow() {
         SwingUtilities.invokeLater(() -> {
             frame = new JFrame("PFHAE Arayüz (kontrol paneli)");
-            frame.setDefaultCloseOperation(JFrame.EXIT_ON_CLOSE);
+            frame.setDefaultCloseOperation(JFrame.DO_NOTHING_ON_CLOSE);
+            frame.addWindowListener(new java.awt.event.WindowAdapter() {
+                @Override
+                public void windowClosing(java.awt.event.WindowEvent e) {
+                    if (terminalTab != null) terminalTab.shutdown();
+                    frame.dispose();
+                    System.exit(0);
+                }
+            });
             frame.setLayout(new BorderLayout(8, 8));
 
             status = new JLabel("Bağlı değil.");
@@ -173,6 +182,8 @@ public final class PanelUI {
             tabbed.addTab("Görev Yöneticisi", taskPane);
             devicePane = buildDevicePane();
             tabbed.addTab("Aygıt Yöneticisi", devicePane);
+            terminalTab = new TerminalTab(app);
+            tabbed.addTab("Terminal", terminalTab);
             tabbed.setEnabledAt(1, true);
             tabbed.addChangeListener(e -> onTabChanged(tabbed.getSelectedComponent()));
             startAutoTimers();
@@ -447,8 +458,10 @@ public final class PanelUI {
         sekmeler.add(menuTab("Genel", 0));
         sekmeler.add(menuTab("Kontrol", 1));
         sekmeler.add(menuTab("Dosya Tarayıcı", 2));
-        sekmeler.add(menuTab("Görev Yöneticisi", 3));
-        sekmeler.add(menuTab("Aygıt Yöneticisi", 4));
+        sekmeler.add(menuTab("Editör", 3));
+        sekmeler.add(menuTab("Görev Yöneticisi", 4));
+        sekmeler.add(menuTab("Aygıt Yöneticisi", 5));
+        sekmeler.add(menuTab("Terminal", 6));
 
         bar.add(dosya);
         bar.add(araclar);
@@ -685,6 +698,28 @@ public final class PanelUI {
         SwingUtilities.invokeLater(() -> {
             if (fsBrowser != null) fsBrowser.setPlaces(places);
         });
+    }
+
+    public void refreshFsBrowser() {
+        SwingUtilities.invokeLater(() -> {
+            if (fsBrowser != null) fsBrowser.refreshCurrent();
+        });
+    }
+
+    public void onTerminalOpened(String id, String shell, boolean admin) {
+        SwingUtilities.invokeLater(() -> {
+            if (terminalTab != null) terminalTab.onSessionOpened(id, shell, admin);
+        });
+    }
+
+    public void onTerminalError(String id, String error) {
+        SwingUtilities.invokeLater(() -> {
+            if (terminalTab != null) terminalTab.onSessionOpenError(id, error);
+        });
+    }
+
+    public void onTerminalOutput(String id, String stream, String data) {
+        if (terminalTab != null) terminalTab.onOutput(id, stream, data);
     }
 
     public void showProcs(String lines) {
@@ -1379,6 +1414,7 @@ JTextField modField = new JTextField(30);
             if (fsBrowser != null) fsBrowser.setEnabled(on && c);
             if (taskPane != null) taskPane.setEnabled(on && c);
             if (devicePane != null) devicePane.setEnabled(on && c);
+            if (terminalTab != null) terminalTab.setEnabled(on && c);
         });
     }
 }

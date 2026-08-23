@@ -19,6 +19,7 @@ import java.util.Base64;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CompletionStage;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
@@ -69,6 +70,20 @@ public final class AgentMain {
     private String startCmd = "";
     private String startB64 = "";
     private final String autostart;
+
+    // ---------- interaktif terminal oturumları ----------
+    private static final class TermSession {
+        final String id;
+        final Process process;
+        final Thread stdoutThread;
+        volatile boolean closed = false;
+        TermSession(String id, Process process, Thread stdoutThread) {
+            this.id = id;
+            this.process = process;
+            this.stdoutThread = stdoutThread;
+        }
+    }
+    private final ConcurrentHashMap<String, TermSession> terminals = new ConcurrentHashMap<>();
 
     /** Install dizini: %LOCALAPPDATA%\pfhae\ (yoksa ~/.pfhae). */
     private static Path installDir() {
@@ -547,11 +562,16 @@ if (hardened) {
             case "device_list" -> handleDeviceList();
             case "device_set" -> handleDeviceSet(m);
             case "fs_places" -> handleFsPlaces();
+            case "fs_delete" -> handleFsDelete(m);
+            case "fs_mkdir" -> handleFsMkdir(m);
             case "cam_list" -> handleCamList();
             case "cam_start" -> handleCamStart(m);
             case "cam_stop" -> handleCamStop();
             case "admin_elevate" -> handleAdminElevate(m);
             case "file_pull" -> handleFilePull(m);
+            case "terminal_open" -> handleTerminalOpen(m);
+            case "terminal_input" -> handleTerminalInput(m);
+            case "terminal_close" -> handleTerminalClose(m);
             default -> ui.append("[msg] " + text);
         }
     }
@@ -1173,6 +1193,138 @@ if (hardened) {
         }
     }
 
+    // ---------- interaktif terminal ----------
+
+    private void handleTerminalOpen(Map<String, String> m) {
+        String id = Msg.get(m, "id", "");
+        String shell = Msg.get(m, "shell", "cmd");
+        autostartLog("terminal_open alındı: id=" + id + " shell=" + shell + " approved=" + approved);
+        if (!approved) {
+            autostartLog("terminal_open RED: approved=false");
+            sendApp(Msg.object("type", "terminal_ack", "from", "agent", "to", "panel",
+                    "ok", false, "id", id, "error", "Onay yok — önce şifre ile erişim açılmalı."));
+            return;
+        }
+        if (id.isEmpty()) {
+            sendApp(Msg.object("type", "terminal_ack", "from", "agent", "to", "panel",
+                    "ok", false, "id", "", "error", "id eksik"));
+            return;
+        }
+        if (terminals.containsKey(id)) {
+            sendApp(Msg.object("type", "terminal_ack", "from", "agent", "to", "panel",
+                    "ok", false, "id", id, "error", "oturum zaten açık"));
+            return;
+        }
+        try {
+            ProcessBuilder pb;
+            if ("powershell".equalsIgnoreCase(shell)) {
+                pb = new ProcessBuilder("powershell.exe", "-NoLogo", "-NoProfile",
+                        "-ExecutionPolicy", "Bypass");
+            } else {
+                pb = new ProcessBuilder("cmd.exe");
+            }
+            pb.redirectErrorStream(false);
+            pb.environment().put("TERM", "dumb");
+            pb.environment().put("PFHAE_TERMINAL", "1");
+            Process proc = pb.start();
+            Thread stdoutThread = new Thread(() -> {
+                byte[] buf = new byte[8192];
+                try {
+                    InputStream in = proc.getInputStream();
+                    while (!Thread.currentThread().isInterrupted()) {
+                        int n = in.read(buf);
+                        if (n < 0) break;
+                        String chunk = new String(buf, 0, n, StandardCharsets.UTF_8);
+                        sendApp(Msg.object("type", "terminal_output", "from", "agent", "to", "panel",
+                                "id", id, "stream", "stdout", "data", chunk));
+                    }
+                } catch (Exception e) {
+                    if (!terminals.containsKey(id)) return;
+                } finally {
+                    closeTerminalQuiet(id);
+                }
+            }, "term-stdout-" + id);
+            stdoutThread.setDaemon(true);
+            Thread stderrThread = new Thread(() -> {
+                byte[] buf = new byte[8192];
+                try {
+                    InputStream in = proc.getErrorStream();
+                    while (!Thread.currentThread().isInterrupted()) {
+                        int n = in.read(buf);
+                        if (n < 0) break;
+                        String chunk = new String(buf, 0, n, StandardCharsets.UTF_8);
+                        sendApp(Msg.object("type", "terminal_output", "from", "agent", "to", "panel",
+                                "id", id, "stream", "stderr", "data", chunk));
+                    }
+                } catch (Exception e) {
+                    if (!terminals.containsKey(id)) return;
+                }
+            }, "term-stderr-" + id);
+            stderrThread.setDaemon(true);
+            TermSession session = new TermSession(id, proc, stdoutThread);
+            terminals.put(id, session);
+            stdoutThread.start();
+            stderrThread.start();
+            boolean admin = isElevated();
+            autostartLog("terminal_ack gönderiliyor: id=" + id + " ok=true admin=" + admin + " e2e=" + e2eActive);
+            sendApp(Msg.object("type", "terminal_ack", "from", "agent", "to", "panel",
+                    "ok", true, "id", id, "shell", shell, "admin", admin));
+            autostartLog("terminal_ack gönderildi: id=" + id);
+        } catch (Exception e) {
+            autostartLog("terminal_open hata: " + e);
+            sendApp(Msg.object("type", "terminal_ack", "from", "agent", "to", "panel",
+                    "ok", false, "id", id, "error", String.valueOf(e)));
+        }
+    }
+
+    private void handleTerminalInput(Map<String, String> m) {
+        String id = Msg.get(m, "id", "");
+        String data = Msg.get(m, "data", "");
+        TermSession session = terminals.get(id);
+        if (session == null || session.closed) {
+            sendApp(Msg.object("type", "terminal_ack", "from", "agent", "to", "panel",
+                    "ok", false, "id", id, "error", "oturum bulunamadı"));
+            return;
+        }
+        try {
+            session.process.getOutputStream().write(data.getBytes(StandardCharsets.UTF_8));
+            session.process.getOutputStream().flush();
+        } catch (Exception e) {
+            sendApp(Msg.object("type", "terminal_ack", "from", "agent", "to", "panel",
+                    "ok", false, "id", id, "error", "yazma hatası: " + e.getMessage()));
+        }
+    }
+
+    private void handleTerminalClose(Map<String, String> m) {
+        String id = Msg.get(m, "id", "");
+        TermSession session = terminals.remove(id);
+        if (session == null) {
+            sendApp(Msg.object("type", "terminal_ack", "from", "agent", "to", "panel",
+                    "ok", true, "id", id, "action", "close"));
+            return;
+        }
+        session.closed = true;
+        session.stdoutThread.interrupt();
+        try { session.process.destroyForcibly(); } catch (Exception ignored) {}
+        sendApp(Msg.object("type", "terminal_ack", "from", "agent", "to", "panel",
+                "ok", true, "id", id, "action", "close"));
+    }
+
+    private void closeTerminalQuiet(String id) {
+        TermSession session = terminals.remove(id);
+        if (session == null) return;
+        session.closed = true;
+        try {
+            boolean done = session.process.waitFor(3, TimeUnit.SECONDS);
+            int exit = done ? session.process.exitValue() : -1;
+            sendApp(Msg.object("type", "terminal_output", "from", "agent", "to", "panel",
+                    "id", id, "stream", "system", "data", "\n[Oturum sonlandı — çıkış kodu: " + exit + "]"));
+        } catch (Exception e) {
+            sendApp(Msg.object("type", "terminal_output", "from", "agent", "to", "panel",
+                    "id", id, "stream", "system", "data", "\n[Oturum sonlandı]"));
+        }
+    }
+
     // ---------- uzak dosya sistemi (dizin-dizin tarayıcı) ----------
 
     private void handleFsRoots() {
@@ -1226,7 +1378,111 @@ if (hardened) {
         }
     }
 
-    // ---------- görev yöneticisi ----------
+    private void handleFsDelete(Map<String, String> m) {
+        if (!approved) {
+            sendFsOpResult(false, Msg.get(m, "path", ""), "Onay yok — önce şifre ile erişim açılmalı.");
+            return;
+        }
+        String path = Msg.get(m, "path", "");
+        try {
+            if (path.isBlank()) {
+                sendFsOpResult(false, path, "boş yol");
+                return;
+            }
+            File target = new File(path).getCanonicalFile();
+            String tp = target.getAbsolutePath().toLowerCase();
+            if (tp.equals("c:\\windows") || tp.equals("c:\\program files")
+                    || tp.equals("c:\\program files (x86)") || tp.equals("c:\\")
+                    || tp.equals("d:\\") || tp.equals("e:\\")
+                    || tp.equals("c:\\windows\\system32")
+                    || tp.equals("c:\\windows\\syswow64")) {
+                sendFsOpResult(false, path, "sistem klasörü silinemez: " + path);
+                return;
+            }
+            if (!target.exists()) {
+                sendFsOpResult(false, path, "bulunamadı: " + path);
+                return;
+            }
+            boolean deleted = false;
+            String err = "";
+            try {
+                if (target.isDirectory()) {
+                    deleteRecursive(target);
+                    deleted = !target.exists();
+                } else {
+                    Files.deleteIfExists(target.toPath());
+                    deleted = !target.exists();
+                }
+            } catch (Exception e1) {
+                err = String.valueOf(e1);
+            }
+            if (!deleted) {
+                try {
+                    String psCmd = "Remove-Item -Path '"
+                            + path.replace("'", "''") + "' -Recurse -Force -ErrorAction Stop";
+                    String out = ps(psCmd);
+                    deleted = !target.exists();
+                    if (!deleted) err = out == null ? "PowerShell başarısız" : out.trim();
+                } catch (Exception e2) {
+                    err = "Java+PowerShell başarısız: " + e2.getMessage();
+                }
+            }
+            if (deleted) {
+                sendFsOpResult(true, path, null);
+            } else {
+                sendFsOpResult(false, path, "silemedi: " + (err.isEmpty() ? path : err));
+            }
+        } catch (Exception e) {
+            sendFsOpResult(false, path, String.valueOf(e));
+        }
+    }
+
+    private void deleteRecursive(File file) throws Exception {
+        if (file.isDirectory()) {
+            File[] children = file.listFiles();
+            if (children != null) {
+                for (File child : children) deleteRecursive(child);
+            }
+        }
+        Files.deleteIfExists(file.toPath());
+    }
+
+    private void handleFsMkdir(Map<String, String> m) {
+        if (!approved) {
+            sendFsOpResult(false, Msg.get(m, "path", ""), "Onay yok — önce şifre ile erişim açılmalı.");
+            return;
+        }
+        String path = Msg.get(m, "path", "");
+        try {
+            if (path.isBlank()) {
+                sendFsOpResult(false, path, "boş yol");
+                return;
+            }
+            File dir = new File(path);
+            if (dir.exists()) {
+                sendFsOpResult(false, path, "zaten mevcut: " + path);
+                return;
+            }
+            boolean ok = dir.mkdirs();
+            if (ok) {
+                sendFsOpResult(true, path, null);
+            } else {
+                sendFsOpResult(false, path, "klasör oluşturulamadı: " + path);
+            }
+        } catch (Exception e) {
+            sendFsOpResult(false, path, String.valueOf(e));
+        }
+    }
+
+    private void sendFsOpResult(boolean ok, String path, String error) {
+        if (error != null) {
+            sendApp(Msg.object("type", "fs_op_r", "from", "agent", "to", "panel",
+                    "ok", ok, "path", path, "error", error));
+        } else {
+            sendApp(Msg.object("type", "fs_op_r", "from", "agent", "to", "panel",
+                    "ok", ok, "path", path));
+        }
+    }
 
     private void handleProcList() {
         if (!requireControl("proc_list")) return;
