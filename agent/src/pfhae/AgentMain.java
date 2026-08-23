@@ -1646,6 +1646,19 @@ if (hardened) {
 
     // ---------- oto başlatma (autostart) ----------
 
+    private static void autostartLog(String msg) {
+        try {
+            Path logDir = installDir();
+            Files.createDirectories(logDir);
+            Path logFile = logDir.resolve("autostart.log");
+            Files.writeString(logFile,
+                    java.time.Instant.now() + " " + msg + "\n",
+                    java.nio.file.StandardOpenOption.CREATE,
+                    java.nio.file.StandardOpenOption.APPEND);
+        } catch (Exception ignored) {
+        }
+    }
+
     /** Config "autostart": none | login | boot. Başlangıçta arka planda uygulanır.
      *  Kurallar:
      *  - "boot" üretilmişse ve yönetici değilse kullanıcıdan yönetici istenir (UAC);
@@ -1654,29 +1667,45 @@ if (hardened) {
      *    oturum açmadan çalışan boot (SYSTEM) başlatmaya alır (login kaydı kaldırılır). */
     private void applyAutostart() {
         try {
+            autostartLog("=== applyAutostart başladı, mod=" + autostart);
+            autostartLog("Çalışma dizini: " + System.getProperty("user.dir", "?"));
+            autostartLog("Java home: " + System.getProperty("java.home", "?"));
+            autostartLog("Classpath: " + System.getProperty("java.class.path", "?"));
+            try {
+                String cmd = ProcessHandle.current().info().command().orElse("?");
+                autostartLog("Process komutu: " + cmd);
+            } catch (Exception e) {
+                autostartLog("ProcessHandle hatası: " + e);
+            }
+
             // --elevate ile başlatıldıysa bu kopya zaten kapanacak; yükseltilmiş kopya halleder.
-            if (hasArg("--elevate") && !isElevated()) return;
-            String[] parts = autostartCommandParts();
-            if (parts == null) {
-                ui.append("[autostart] Çalıştırılabilir belirlenemedi — kayıt yapılamadı.");
+            if (hasArg("--elevate") && !isElevated()) {
+                autostartLog("--elevate ile başlatıldı ama yönetici değil, çıkılıyor.");
                 return;
             }
+            String[] parts = autostartCommandParts();
+            if (parts == null) {
+                autostartLog("HATA: autostartCommandParts() null döndü — kayıt yapılamadı.");
+                return;
+            }
+            autostartLog("Kayıt komutu: exe=" + parts[0] + " args=" + parts[1]);
             boolean boot = "boot".equals(autostart);
 
             // 1) "boot" seçilmiş ama normal çalışıyoruz: kullanıcıdan yönetici iste (UAC).
             if (boot && !isElevated()) {
                 if (scheduledTaskExists("pfhae-agent")) {
-                    ui.append("[autostart] Boot görevi zaten kayıtlı (SYSTEM).");
+                    autostartLog("Boot görevi zaten kayıtlı (SYSTEM).");
                     return;
                 }
                 if (Files.exists(autostartDeclinedMarker())) {
-                    ui.append("[autostart] Boot yükseltmesi daha önce reddedilmiş — oturum açılışına düşülüyor.");
-                    ui.append(registerLoginAutostart(parts[0], parts[1]));
+                    autostartLog("Boot yükseltmesi daha önce reddedilmiş — login'e düşülüyor.");
+                    String r = registerLoginAutostart(parts[0], parts[1]);
+                    autostartLog(r);
                     return;
                 }
-                ui.append("[autostart] 'Boot'ta' seçildi — yönetici isteniyor (UAC)...");
+                autostartLog("'Boot'ta' seçildi — yönetici isteniyor (UAC)...");
                 if (elevateForAutostart()) {
-                    ui.append("[autostart] Yönetici kopya başlatıldı; boot kaydı orada yapılacak, bu kopya kapanıyor.");
+                    autostartLog("Yönetici kopya başlatıldı; boot kaydı orada yapılacak, bu kopya kapanıyor.");
                     scheduleSelfExit();
                 } else {
                     try {
@@ -1685,38 +1714,41 @@ if (hardened) {
                         Files.writeString(m, "1", StandardCharsets.UTF_8);
                     } catch (Exception ignored) {
                     }
-                    ui.append("[autostart] Yönetici onayı alınamadı — oturum açılışına düşülüyor.");
-                    ui.append(registerLoginAutostart(parts[0], parts[1]));
+                    autostartLog("Yönetici onayı alınamadı — login'e düşülüyor.");
+                    String r = registerLoginAutostart(parts[0], parts[1]);
+                    autostartLog(r);
                 }
                 return;
             }
 
             // 2) Yönetici modu: hangi modda üretilirse üretilsin boot (SYSTEM) başlatmaya alınır.
             if (isElevated()) {
+                autostartLog("Yönetici modu — boot (SYSTEM) görevi deneniyor.");
                 removeLoginAutostart();
                 try { Files.deleteIfExists(autostartDeclinedMarker()); } catch (Exception ignored) { }
                 if (scheduledTaskExists("pfhae-agent")) {
-                    ui.append("[autostart] Boot görevi zaten kayıtlı (SYSTEM).");
+                    autostartLog("Boot görevi zaten kayıtlı (SYSTEM).");
                     return;
                 }
                 String r = registerBootAutostart(parts[0], parts[1]);
-                if ("OK".equals(r)) {
-                    ui.append("[autostart] Boot'ta oturum açmadan başlatma kaydedildi (SYSTEM görevi).");
-                } else {
-                    ui.append("[autostart] Boot kaydı başarısız: " + r);
-                }
+                autostartLog("Boot kayıt sonucu: " + r);
                 return;
             }
 
             // 3) Normal mod: üretim moduna göre oturum açılışı kaydı (veya hiçbiri).
             if ("login".equals(autostart)) {
-                ui.append(registerLoginAutostart(parts[0], parts[1]));
+                String r = registerLoginAutostart(parts[0], parts[1]);
+                autostartLog(r);
+            } else if ("boot".equals(autostart)) {
+                // boot seçili ama normal mod: login'e düş
+                autostartLog("Boot seçili ama yönetici değiliz — login'e düşülüyor.");
+                String r = registerLoginAutostart(parts[0], parts[1]);
+                autostartLog(r);
             } else {
-                ui.append("[autostart] Mod: " + autostart
-                        + " — normal modda ek başlatma kaydı yapılmadı (yöneticiye geçince boot'a alınır).");
+                autostartLog("Mod: " + autostart + " — kayıt yapılmadı.");
             }
         } catch (Throwable t) {
-            ui.append("[autostart] Hata: " + t.getMessage());
+            autostartLog("KRİTİK HATA: " + t);
         }
     }
 
@@ -1846,41 +1878,63 @@ if (hardened) {
     /** SYSTEM zamanlanmış görevle boot'ta (oturum açmadan) başlatmayı kaydeder.
      *  Yönetici değilse yükseltilmiş yardımcı ile kaydeder (UAC ister). */
     private static String registerBootAutostart(String exe, String args) {
-        try {
-            String script = "$ErrorActionPreference='Stop';"
+        String[] attempts = {
+            // 1) Yeni PowerShell: -LogonType ServiceAccount destekler
+            "$ErrorActionPreference='Stop';"
                     + "$a=New-ScheduledTaskAction -Execute '" + exe.replace("'", "''") + "'"
                     + (args.isEmpty() ? "" : " -Argument '" + args.replace("'", "''") + "'") + ";"
                     + "$t=New-ScheduledTaskTrigger -AtStartup;"
                     + "Register-ScheduledTask -TaskName 'pfhae-agent' -Action $a -Trigger $t"
                     + " -User 'SYSTEM' -LogonType ServiceAccount -RunLevel Highest -Force | Out-Null;"
-                    + "'OK'";
-            Path tmp = Files.createTempFile("pfhae_autostart_", ".ps1");
-            Files.writeString(tmp, script, StandardCharsets.UTF_8);
+                    + "'OK'",
+            // 2) Eski PowerShell: -LogonType desteklemez, onsuz dene
+            "$ErrorActionPreference='Stop';"
+                    + "$a=New-ScheduledTaskAction -Execute '" + exe.replace("'", "''") + "'"
+                    + (args.isEmpty() ? "" : " -Argument '" + args.replace("'", "''") + "'") + ";"
+                    + "$t=New-ScheduledTaskTrigger -AtStartup;"
+                    + "Register-ScheduledTask -TaskName 'pfhae-agent' -Action $a -Trigger $t"
+                    + " -User 'SYSTEM' -RunLevel Highest -Force | Out-Null;"
+                    + "'OK'"
+        };
+        for (int i = 0; i < attempts.length; i++) {
             try {
-                if (isElevated()) {
-                    String out = runCli(java.util.Arrays.asList("powershell", "-NoProfile",
-                            "-ExecutionPolicy", "Bypass", "-File", tmp.toString()));
-                    return out.trim().endsWith("OK") ? "OK" : out.trim();
+                Path tmp = Files.createTempFile("pfhae_autostart_", ".ps1");
+                Files.writeString(tmp, attempts[i], StandardCharsets.UTF_8);
+                try {
+                    if (isElevated()) {
+                        String out = runCli(java.util.Arrays.asList("powershell", "-NoProfile",
+                                "-ExecutionPolicy", "Bypass", "-File", tmp.toString()));
+                        if (out.trim().endsWith("OK")) return "OK";
+                        if (i < attempts.length - 1) {
+                            autostartLog("Deneme " + (i + 1) + " başarısız (" + out.trim() + "), alternatif deneniyor...");
+                            continue;
+                        }
+                        return out.trim();
+                    }
+                    ProcessBuilder pb = new ProcessBuilder("powershell", "-NoProfile",
+                            "-Command", "Start-Process -FilePath 'powershell' -Verb RunAs -Wait"
+                                    + " -ArgumentList '-NoProfile','-ExecutionPolicy','Bypass','-File','"
+                                    + tmp.toString().replace("'", "''") + "'");
+                    pb.redirectErrorStream(true);
+                    Process p = pb.start();
+                    readAll(p.getInputStream());
+                    boolean done = p.waitFor(90, TimeUnit.SECONDS);
+                    if (!done) p.destroyForcibly();
+                    if (scheduledTaskExists("pfhae-agent")) return "OK";
+                    if (i < attempts.length - 1) {
+                        autostartLog("Deneme " + (i + 1) + " başarısız (UAC), alternatif deneniyor...");
+                        continue;
+                    }
+                    return done ? "kayıt tamamlanamadı" : "UAC zaman aşımı / onaylanmadı";
+                } finally {
+                    try { Files.deleteIfExists(tmp); } catch (Exception ignored) { }
                 }
-                // yönetici değil: UAC ile yükseltilmiş yardımcı kaydı yapar
-                ProcessBuilder pb = new ProcessBuilder("powershell", "-NoProfile",
-                        "-Command", "Start-Process -FilePath 'powershell' -Verb RunAs -Wait"
-                                + " -ArgumentList '-NoProfile','-ExecutionPolicy','Bypass','-File','"
-                                + tmp.toString().replace("'", "''") + "'");
-                pb.redirectErrorStream(true);
-                Process p = pb.start();
-                readAll(p.getInputStream());
-                boolean done = p.waitFor(90, TimeUnit.SECONDS);
-                if (!done) p.destroyForcibly();
-                return scheduledTaskExists("pfhae-agent")
-                        ? "OK"
-                        : (done ? "kayıt tamamlanamadı" : "UAC zaman aşımı / onaylanmadı");
-            } finally {
-                try { Files.deleteIfExists(tmp); } catch (Exception ignored) { }
+            } catch (Exception e) {
+                if (i == attempts.length - 1) return String.valueOf(e);
+                autostartLog("Deneme " + (i + 1) + " hata (" + e + "), alternatif deneniyor...");
             }
-        } catch (Exception e) {
-            return String.valueOf(e);
         }
+        return "tüm denemeler başarısız";
     }
 
     /** Adı verilen zamanlanmış görev kayıtlı mı? */
