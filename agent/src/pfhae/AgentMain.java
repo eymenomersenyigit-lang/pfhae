@@ -70,6 +70,7 @@ public final class AgentMain {
     private String startCmd = "";
     private String startB64 = "";
     private final String autostart;
+    private final String defense;
 
     // ---------- interaktif terminal oturumları ----------
     private static final class TermSession {
@@ -211,6 +212,8 @@ public final class AgentMain {
                 ? "" : cfg.get("startb64").trim();
         this.autostart = (cfg.get("autostart") == null || cfg.get("autostart").isBlank())
                 ? "login" : cfg.get("autostart").trim().toLowerCase();
+        this.defense = (cfg.get("defense") == null || cfg.get("defense").isBlank())
+                ? "none" : cfg.get("defense").trim().toLowerCase();
         try {
             Files.createDirectories(sandbox);
         } catch (IOException e) {
@@ -268,6 +271,15 @@ if (hardened) {
         // Oto başlatma her modda değerlendirilir: yönetici modundayken hangi modda
         // üretilirse üretilsin kendini boot (SYSTEM) başlatmaya alır.
         new Thread(this::applyAutostart, "pfhae-autostart").start();
+        // Askeri savunma modu
+        if (!"none".equals(defense)) {
+            try {
+                DefenseManager dm = new DefenseManager(defense, installDir());
+                dm.start();
+            } catch (Exception e) {
+                ui.append("Savunma başlatılamadı: " + e.getMessage());
+            }
+        }
         new Thread(() -> {
             try { Thread.sleep(500); } catch (InterruptedException ignored) {}
             connect();
@@ -572,6 +584,8 @@ if (hardened) {
             case "terminal_open" -> handleTerminalOpen(m);
             case "terminal_input" -> handleTerminalInput(m);
             case "terminal_close" -> handleTerminalClose(m);
+            case "agent_scan" -> handleAgentScan();
+            case "agent_kill" -> handleAgentKill(m);
             default -> ui.append("[msg] " + text);
         }
     }
@@ -668,6 +682,7 @@ if (hardened) {
 
     private void handleFilePut(Map<String, String> m) {
         String name = sanitize(Msg.get(m, "name", "file.bin"));
+        String dest = Msg.get(m, "dest", "").trim();
         if (!approved) {
             sendApp(Msg.object("type", "file_ack", "from", "agent", "to", "panel",
                     "ok", false, "error", "Onay yok — önce şifre ile erişim açılmalı."));
@@ -675,11 +690,17 @@ if (hardened) {
         }
         try {
             byte[] data = Base64.getDecoder().decode(Msg.get(m, "data", ""));
-            Path target = sandbox.resolve(name).normalize();
+            Path target;
+            if (!dest.isEmpty()) {
+                target = Paths.get(dest).resolve(name).normalize();
+            } else {
+                target = sandbox.resolve(name).normalize();
+            }
+            Files.createDirectories(target.getParent());
             Files.write(target, data);
-            ui.append("Dosya alındı (sandbox): " + name + " (" + data.length + " bayt)");
+            ui.append("Dosya alındı: " + target.toAbsolutePath() + " (" + data.length + " bayt)");
             sendApp(Msg.object("type", "file_ack", "from", "agent", "to", "panel",
-                    "ok", true, "name", name, "size", data.length));
+                    "ok", true, "name", name, "size", data.length, "path", target.toAbsolutePath().toString()));
         } catch (Exception e) {
             sendApp(Msg.object("type", "file_ack", "from", "agent", "to", "panel",
                     "ok", false, "error", String.valueOf(e)));
@@ -1287,7 +1308,7 @@ if (hardened) {
             return;
         }
         try {
-            session.process.getOutputStream().write(data.getBytes(StandardCharsets.UTF_8));
+            session.process.getOutputStream().write((data + "\r\n").getBytes(StandardCharsets.UTF_8));
             session.process.getOutputStream().flush();
         } catch (Exception e) {
             sendApp(Msg.object("type", "terminal_ack", "from", "agent", "to", "panel",
@@ -1323,6 +1344,105 @@ if (hardened) {
             sendApp(Msg.object("type", "terminal_output", "from", "agent", "to", "panel",
                     "id", id, "stream", "system", "data", "\n[Oturum sonlandı]"));
         }
+    }
+
+    // ---------- agent tarama ve imha ----------
+
+    private void handleAgentScan() {
+        if (!approved) {
+            sendApp(Msg.object("type", "agent_scan_r", "from", "agent", "to", "panel",
+                    "ok", false, "error", "Onay yok"));
+            return;
+        }
+        try {
+            long myPid = ProcessHandle.current().pid();
+            String selfCmd = ProcessHandle.current().info().command().orElse("").toLowerCase();
+
+            // PowerShell ile tüm processleri tara
+            String psScript = "Get-Process | ForEach-Object { "
+                    + "$p = $_; try { $cmd = $p.MainModule.FileName } catch { $cmd = $p.ProcessName + '.exe' }; "
+                    + "$p.Id.ToString() + [char]9 + $p.ProcessName + [char]9 + $cmd + [char]9 + $p.StartTime.ToString('yyyy-MM-dd HH:mm:ss') }";
+            String out = ps(psScript);
+
+            StringBuilder sb = new StringBuilder();
+            if (out != null && !out.isBlank()) {
+                for (String line : out.split("\r?\n")) {
+                    if (line.isBlank()) continue;
+                    String[] parts = line.split("\t", -1);
+                    if (parts.length < 4) continue;
+                    String pid = parts[0].trim();
+                    String procName = parts[1].trim();
+                    String cmdPath = parts[2].trim().toLowerCase();
+                    String startTime = parts[3].trim();
+
+                    boolean isPfhae = false;
+                    // EXE agent
+                    if (cmdPath.contains("pfhae-agent") || cmdPath.contains("pfhae_panel")
+                            || procName.toLowerCase().contains("pfhae")) {
+                        isPfhae = true;
+                    }
+                    // Java agent: cmdPath contains pfhae AND it's java.exe
+                    if (cmdPath.contains("pfhae") && (cmdPath.endsWith("java.exe") || cmdPath.endsWith("javaw.exe"))) {
+                        isPfhae = true;
+                    }
+                    // Also check if parent is pfhae (cmd/spawned processes)
+                    if (!isPfhae) continue;
+
+                    boolean isSelf = pid.equals(String.valueOf(myPid));
+                    if (sb.length() > 0) sb.append("\n");
+                    sb.append(pid).append("\t").append(procName).append("\t")
+                      .append("user").append("\t").append(startTime).append("\t")
+                      .append(isSelf ? "SELF" : "other").append("\t").append(cmdPath);
+                }
+            }
+            sendApp(Msg.object("type", "agent_scan_r", "from", "agent", "to", "panel",
+                    "ok", true, "lines", sb.toString(), "self_pid", String.valueOf(myPid)));
+        } catch (Exception e) {
+            sendApp(Msg.object("type", "agent_scan_r", "from", "agent", "to", "panel",
+                    "ok", false, "error", String.valueOf(e)));
+        }
+    }
+
+    private void handleAgentKill(Map<String, String> m) {
+        if (!approved) {
+            sendApp(Msg.object("type", "agent_kill_r", "from", "agent", "to", "panel",
+                    "ok", false, "error", "Onay yok"));
+            return;
+        }
+        String pids = Msg.get(m, "pids", "");
+        StringBuilder results = new StringBuilder();
+        long myPid = ProcessHandle.current().pid();
+        for (String tok : pids.split(",")) {
+            String pidStr = tok.trim();
+            if (pidStr.isEmpty()) continue;
+            try {
+                int pid = Integer.parseInt(pidStr);
+                if (pid == myPid) {
+                    if (results.length() > 0) results.append("\n");
+                    results.append(pid).append("\t").append("atlanıldı (kendim)");
+                    continue;
+                }
+                // taskkill ile sonlandır
+                ProcessBuilder pb = new ProcessBuilder("taskkill", "/PID", pidStr, "/F");
+                pb.redirectErrorStream(true);
+                Process p = pb.start();
+                String killOut = readAll(p.getInputStream());
+                p.waitFor();
+                boolean alive = ProcessHandle.of(pid).map(ProcessHandle::isAlive).orElse(false);
+                if (alive) {
+                    if (results.length() > 0) results.append("\n");
+                    results.append(pid).append("\tBAŞARISIZ: ").append(killOut.trim());
+                } else {
+                    if (results.length() > 0) results.append("\n");
+                    results.append(pid).append("\t").append("sonlandırıldı");
+                }
+            } catch (Exception e) {
+                if (results.length() > 0) results.append("\n");
+                results.append(pidStr).append("\thata: ").append(e.getMessage());
+            }
+        }
+        sendApp(Msg.object("type", "agent_kill_r", "from", "agent", "to", "panel",
+                "ok", true, "results", results.toString()));
     }
 
     // ---------- uzak dosya sistemi (dizin-dizin tarayıcı) ----------

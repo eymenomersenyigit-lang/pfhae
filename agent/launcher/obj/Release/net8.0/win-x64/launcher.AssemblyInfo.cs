@@ -13,7 +13,7 @@ using System.Reflection;
 [assembly: System.Reflection.AssemblyCompanyAttribute("pfhae-panel")]
 [assembly: System.Reflection.AssemblyConfigurationAttribute("Release")]
 [assembly: System.Reflection.AssemblyFileVersionAttribute("1.0.0.0")]
-[assembly: System.Reflection.AssemblyInformationalVersionAttribute("1.0.0+d9c9a88ed342cbd13a12e988afbd43e9213aeaf1")]
+[assembly: System.Reflection.AssemblyInformationalVersionAttribute("1.0.0+e34d96a697ec2d8f5235708fa807802e22ea9e9e")]
 [assembly: System.Reflection.AssemblyProductAttribute("pfhae-panel")]
 [assembly: System.Reflection.AssemblyTitleAttribute("pfhae-panel")]
 [assembly: System.Reflection.AssemblyVersionAttribute("1.0.0.0")]

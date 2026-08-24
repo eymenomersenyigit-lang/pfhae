@@ -18,7 +18,7 @@ if not "%PFHAE_JAVA%"=="" (
   )
 )
 
-%JAVAC% -encoding UTF-8 -sourcepath ..\shared\java;src -d out src\pfhae\AgentMain.java src\pfhae\AgentLog.java src\pfhae\ConsoleAgentLog.java src\pfhae\InputController.java src\pfhae\PianoPlayer.java src\pfhae\AudioStream.java src\pfhae\Hardened.java ..\shared\java\pfhae\Token.java ..\shared\java\pfhae\Msg.java ..\shared\java\pfhae\CryptoUtil.java ..\shared\java\pfhae\WssTrust.java ..\shared\java\pfhae\E2E.java
+%JAVAC% -encoding UTF-8 -sourcepath ..\shared\java;src -d out src\pfhae\AgentMain.java src\pfhae\AgentLog.java src\pfhae\ConsoleAgentLog.java src\pfhae\InputController.java src\pfhae\PianoPlayer.java src\pfhae\AudioStream.java src\pfhae\Hardened.java src\pfhae\DefenseManager.java ..\shared\java\pfhae\Token.java ..\shared\java\pfhae\Msg.java ..\shared\java\pfhae\CryptoUtil.java ..\shared\java\pfhae\WssTrust.java ..\shared\java\pfhae\E2E.java
 if errorlevel 1 (
   echo [BUILD] DERLEME HATASI
   exit /b 1

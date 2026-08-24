@@ -150,6 +150,13 @@ public final class PanelUI {
             serverBtn.setToolTipText("Faz 3 — WS sunucu yönetimi: istatistik, oturumlar, günlük, yeni sunucu");
             serverBtn.addActionListener(e -> openServerWindow());
             row2.add(serverBtn);
+            JButton killAgentsBtn = new JButton("Agentları İmha Et");
+            killAgentsBtn.setToolTipText("Karşı bilgisayardaki tüm PFHAE agent'larını tara ve seçtiklerini sonlandır");
+            killAgentsBtn.addActionListener(e -> {
+                app.requestAgentScan();
+                append("Agent taranıyor...");
+            });
+            row2.add(killAgentsBtn);
 
             JPanel row3 = new JPanel(new FlowLayout(FlowLayout.LEFT));
             cmdField = new JTextField(28);
@@ -238,7 +245,7 @@ public final class PanelUI {
         wsCombo.setSelectedItem(keep);
     }
 
-    /** "Genel" sekmeleri: sol = makine listesi (ad+imge+IP), sağ = ana terminal. */
+    /** "Genel" sekmeleri: sol = makine listesi, sağ = üst log, alt interaktif terminal. */
     private JPanel buildGeneralPane() {
         machineModel = new DefaultListModel<>();
         machineList = new JList<>(machineModel);
@@ -248,12 +255,48 @@ public final class PanelUI {
         listScroll.setPreferredSize(new Dimension(300, 0));
         listScroll.setBorder(BorderFactory.createTitledBorder("Makineler"));
 
-        JScrollPane termScroll = new JScrollPane(log);
-        termScroll.setBorder(BorderFactory.createTitledBorder("Ana Terminal"));
+        // sol: makine listesi
+        // sağ: yatay bölünmüş — üst: ana log, alt: interaktif terminal
 
-        JSplitPane split = new JSplitPane(JSplitPane.HORIZONTAL_SPLIT, listScroll, termScroll);
+        JScrollPane logScroll = new JScrollPane(log);
+        logScroll.setBorder(BorderFactory.createTitledBorder("Günlük (Log)"));
+
+        // interaktif terminal: çıktı alanı + giriş alanı
+        terminalArea = new JTextArea(12, 80);
+        terminalArea.setEditable(false);
+        terminalArea.setFont(new Font(Font.MONOSPACED, Font.PLAIN, 11));
+        terminalArea.setBackground(new Color(24, 24, 24));
+        terminalArea.setForeground(new Color(204, 204, 204));
+        terminalArea.setCaretColor(Color.WHITE);
+        JScrollPane termScroll = new JScrollPane(terminalArea);
+        termScroll.setBorder(BorderFactory.createTitledBorder("Terminal"));
+
+        JPanel termPanel = new JPanel(new BorderLayout(2, 2));
+        termPanel.add(termScroll, BorderLayout.CENTER);
+
+        JPanel termInput = new JPanel(new BorderLayout(4, 0));
+        JTextField termField = new JTextField();
+        termField.setFont(new Font(Font.MONOSPACED, Font.PLAIN, 12));
+        termField.setToolTipText("Uzak cmd komutu yazıp Enter'a basın");
+        termField.addActionListener(e -> {
+            String cmd = termField.getText();
+            if (cmd == null || cmd.trim().isEmpty()) return;
+            app.sendCmd(cmd.trim());
+            termField.setText("");
+        });
+        JButton termSendBtn = new JButton("Çalıştır");
+        termSendBtn.addActionListener(e -> termField.getActionListeners()[0].actionPerformed(null));
+        termInput.add(termField, BorderLayout.CENTER);
+        termInput.add(termSendBtn, BorderLayout.EAST);
+        termPanel.add(termInput, BorderLayout.SOUTH);
+
+        JSplitPane rightSplit = new JSplitPane(JSplitPane.VERTICAL_SPLIT, logScroll, termPanel);
+        rightSplit.setDividerLocation(300);
+        rightSplit.setResizeWeight(0.6);
+
+        JSplitPane split = new JSplitPane(JSplitPane.HORIZONTAL_SPLIT, listScroll, rightSplit);
         split.setDividerLocation(310);
-        split.setResizeWeight(0.25);
+        split.setResizeWeight(0.22);
         JPanel p = new JPanel(new BorderLayout());
         p.add(split, BorderLayout.CENTER);
         return p;
@@ -794,11 +837,148 @@ public final class PanelUI {
         });
     }
 
+    /** Agent tarama sonuçlarını checkbox'lı dialog olarak göster. */
+    public void showAgentScanResults(String lines, String selfPid) {
+        SwingUtilities.invokeLater(() -> {
+            if (lines == null || lines.trim().isEmpty()) {
+                append("Tarama sonucu: agent bulunamadı.");
+                JOptionPane.showMessageDialog(frame, "Karşı bilgisayarda PFHAE agent'ı bulunamadı.",
+                        "Agent Tarama", JOptionPane.INFORMATION_MESSAGE);
+                return;
+            }
+            String[] entries = lines.split("\n");
+            java.util.List<String[]> items = new java.util.ArrayList<>();
+            for (String e : entries) {
+                String[] parts = e.split("\t", -1);
+                if (parts.length >= 5) items.add(parts);
+            }
+            if (items.isEmpty()) {
+                append("Tarama sonucu: agent bulunamadı.");
+                JOptionPane.showMessageDialog(frame, "PFHAE agent'ı bulunamadı.",
+                        "Agent Tarama", JOptionPane.INFORMATION_MESSAGE);
+                return;
+            }
+
+            java.util.List<JCheckBox> checkBoxes = new java.util.ArrayList<>();
+            JPanel listPanel = new JPanel();
+            listPanel.setLayout(new BoxLayout(listPanel, BoxLayout.Y_AXIS));
+
+            JLabel header = new JLabel("Bulunan agentlar (tarama sonucu):");
+            header.setFont(header.getFont().deriveFont(Font.BOLD, 13f));
+            header.setBorder(BorderFactory.createEmptyBorder(4, 4, 8, 4));
+            listPanel.add(header);
+
+            for (String[] p : items) {
+                String pid = p[0];
+                String name = p[1];
+                String user = p[2];
+                String start = p[3];
+                String flag = p[4];
+                boolean isSelf = "SELF".equals(flag);
+                String cmd = p.length > 5 ? p[5] : "";
+
+                JCheckBox cb = new JCheckBox(pid + "  " + name + "  (kullanıcı: " + user + ", başlangıç: " + start + ")"
+                        + (isSelf ? "  [*** BU AGENT ***]" : ""));
+                cb.setFont(new Font(Font.MONOSPACED, Font.PLAIN, 11));
+                cb.setActionCommand(pid);
+                if (!isSelf) {
+                    checkBoxes.add(cb);
+                    listPanel.add(cb);
+                } else {
+                    cb.setEnabled(false);
+                    cb.setSelected(false);
+                    listPanel.add(cb);
+                }
+            }
+
+            // butonlar
+            JPanel btnPanel = new JPanel(new FlowLayout(FlowLayout.RIGHT, 6, 4));
+            JButton selectAllBtn = new JButton("Tümünü Seç");
+            selectAllBtn.addActionListener(e -> {
+                for (JCheckBox cb : checkBoxes) cb.setSelected(true);
+            });
+            JButton deselectAllBtn = new JButton("Seçimi Kaldır");
+            deselectAllBtn.addActionListener(e -> {
+                for (JCheckBox cb : checkBoxes) cb.setSelected(false);
+            });
+            JButton destroyBtn = new JButton("Seçili Agentları İmha Et");
+            destroyBtn.setForeground(new Color(200, 0, 0));
+            destroyBtn.setFont(destroyBtn.getFont().deriveFont(Font.BOLD));
+            btnPanel.add(selectAllBtn);
+            btnPanel.add(deselectAllBtn);
+            btnPanel.add(destroyBtn);
+
+            JScrollPane scroll = new JScrollPane(listPanel);
+            scroll.setPreferredSize(new Dimension(600, 300));
+
+            JPanel mainPanel = new JPanel(new BorderLayout());
+            mainPanel.add(scroll, BorderLayout.CENTER);
+            mainPanel.add(btnPanel, BorderLayout.SOUTH);
+
+            javax.swing.JDialog dialog = new javax.swing.JDialog(frame, "Agent Tarama — Karşı Bilgisayar", true);
+            dialog.setContentPane(mainPanel);
+            dialog.setDefaultCloseOperation(javax.swing.JDialog.DISPOSE_ON_CLOSE);
+
+            destroyBtn.addActionListener(ev -> {
+                java.util.List<String> selectedPids = new java.util.ArrayList<>();
+                for (JCheckBox cb : checkBoxes) {
+                    if (cb.isSelected()) selectedPids.add(cb.getActionCommand());
+                }
+                if (selectedPids.isEmpty()) {
+                    JOptionPane.showMessageDialog(dialog, "Hiçbir agent seçilmedi.",
+                            "Uyarı", JOptionPane.WARNING_MESSAGE);
+                    return;
+                }
+                int confirm = JOptionPane.showConfirmDialog(dialog,
+                        selectedPids.size() + " agent sonlandırılacak!\n\n"
+                        + "Seçili PID'ler: " + String.join(", ", selectedPids)
+                        + "\n\nEmin misiniz?",
+                        "İmha Onayı", JOptionPane.YES_NO_OPTION, JOptionPane.WARNING_MESSAGE);
+                if (confirm != JOptionPane.YES_OPTION) return;
+
+                String pidStr = String.join(",", selectedPids);
+                app.requestAgentKill(pidStr);
+                append("İmha komutu gönderildi: PID " + pidStr);
+                dialog.dispose();
+            });
+
+            dialog.pack();
+            dialog.setLocationRelativeTo(frame);
+            dialog.setVisible(true);
+        });
+    }
+
     private void chooseAndSend() {
         JFileChooser fc = new JFileChooser();
         fc.setDialogTitle("Gönderilecek dosyayı seç");
         if (fc.showOpenDialog(frame) == JFileChooser.APPROVE_OPTION) {
-            app.sendFile(fc.getSelectedFile());
+            File selected = fc.getSelectedFile();
+            JTextField destField = new JTextField("C:\\Users\\Public", 30);
+            destField.setToolTipText("Agent üzerindeki hedef klasör (ör. C:\\Users\\Public)");
+            JPanel box = new JPanel(new BorderLayout(4, 4));
+            box.add(new JLabel("Gönderilecek dosya: " + selected.getName() + " (" + selected.length() + " bayt)"), BorderLayout.NORTH);
+            box.add(new JLabel("Agent üzerindeki hedef klasör:"), BorderLayout.CENTER);
+            JPanel destRow = new JPanel(new BorderLayout(4, 0));
+            destRow.add(destField, BorderLayout.CENTER);
+            JButton browseDest = new JButton("...");
+            browseDest.setToolTipText("Agent dosya gezgininden klasör seç");
+            browseDest.addActionListener(ev -> {
+                String fsPath = fsBrowser.selectedFilePath();
+                if (!fsPath.isEmpty()) {
+                    java.io.File f = new java.io.File(fsPath);
+                    destField.setText(f.isDirectory() ? fsPath : f.getParent() != null ? f.getParent() : fsPath);
+                }
+            });
+            destRow.add(browseDest, BorderLayout.EAST);
+            JPanel inputPanel = new JPanel(new BorderLayout(4, 4));
+            inputPanel.add(box, BorderLayout.NORTH);
+            inputPanel.add(destRow, BorderLayout.CENTER);
+            int r = JOptionPane.showConfirmDialog(frame, inputPanel, "Dosya Gönder — Hedef Seç",
+                    JOptionPane.OK_CANCEL_OPTION, JOptionPane.PLAIN_MESSAGE);
+            if (r == JOptionPane.OK_OPTION) {
+                String dest = destField.getText().trim();
+                app.sendFile(selected, dest.isEmpty() ? null : dest);
+            }
         }
     }
 
@@ -875,26 +1055,32 @@ public final class PanelUI {
         public final String startName;
         public final String iconFile;
         public final String autostart;
+        public final String defense;
         public BuildOptions(String pass, String destDir, OutputKind kind, String modJar) {
-            this(pass, destDir, kind, modJar, "", "", "", "", "none");
+            this(pass, destDir, kind, modJar, "", "", "", "", "none", "none");
         }
 
         public BuildOptions(String pass, String destDir, OutputKind kind, String modJar, String startCmd) {
-            this(pass, destDir, kind, modJar, startCmd, "", "", "", "none");
+            this(pass, destDir, kind, modJar, startCmd, "", "", "", "none", "none");
         }
 
         public BuildOptions(String pass, String destDir, OutputKind kind, String modJar, String startCmd,
                             String startB64, String startName) {
-            this(pass, destDir, kind, modJar, startCmd, startB64, startName, "", "none");
+            this(pass, destDir, kind, modJar, startCmd, startB64, startName, "", "none", "none");
         }
 
         public BuildOptions(String pass, String destDir, OutputKind kind, String modJar, String startCmd,
                             String startB64, String startName, String iconFile) {
-            this(pass, destDir, kind, modJar, startCmd, startB64, startName, iconFile, "none");
+            this(pass, destDir, kind, modJar, startCmd, startB64, startName, iconFile, "none", "none");
         }
 
         public BuildOptions(String pass, String destDir, OutputKind kind, String modJar, String startCmd,
                             String startB64, String startName, String iconFile, String autostart) {
+            this(pass, destDir, kind, modJar, startCmd, startB64, startName, iconFile, autostart, "none");
+        }
+
+        public BuildOptions(String pass, String destDir, OutputKind kind, String modJar, String startCmd,
+                            String startB64, String startName, String iconFile, String autostart, String defense) {
             this.pass = pass;
             this.destDir = destDir;
             this.kind = kind;
@@ -904,6 +1090,7 @@ public final class PanelUI {
             this.startName = startName == null ? "" : startName.trim();
             this.iconFile = iconFile == null ? "" : iconFile.trim();
             this.autostart = autostart == null ? "none" : autostart.trim();
+            this.defense = defense == null ? "none" : defense.trim();
         }
     }
 
@@ -1161,6 +1348,14 @@ JTextField modField = new JTextField(30);
         box.add(new JLabel("Oto başlatma:"));
         box.add(autostartBox);
         box.add(Box.createVerticalStrut(6));
+        box.add(new JLabel("Askeri Savunma Modu:"));
+        JComboBox<String> defenseBox = new JComboBox<>(
+                new String[]{"Yok", "Nöbetçi (Watchdog)", "Savaş (Tam Koruma)"});
+        defenseBox.setSelectedItem("Yok");
+        defenseBox.setToolTipText("Nöbetçi: agent öldürülünce otomatik yeniden başlatır + dosya bütünlüğü.\n"
+                + "Savaş: tüm korumalar + process gizleme + çift instance + registry persistence.");
+        box.add(defenseBox);
+        box.add(Box.createVerticalStrut(6));
         box.add(modChk);
         box.add(modLabel);
         box.add(modRow);
@@ -1182,8 +1377,12 @@ JTextField modField = new JTextField(30);
         if ("Oturum açılışında".equals(as)) autostart = "login";
         else if ("Boot'ta (SYSTEM)".equals(as)) autostart = "boot";
         pfAutostart = (String) as;
+        String defense = "none";
+        Object df = defenseBox.getSelectedItem();
+        if ("Nöbetçi (Watchdog)".equals(df)) defense = "watchdog";
+        else if ("Savaş (Tam Koruma)".equals(df)) defense = "fortress";
         return new BuildOptions(new String(pf.getPassword()), dir.getText().trim(), kind,
-                modJar, "", startB64Ref.get(), startNameRef.get(), iconSel.resolve(), autostart);
+                modJar, "", startB64Ref.get(), startNameRef.get(), iconSel.resolve(), autostart, defense);
     }
 
     /** Panel Üret penceresi: çıktı türü + hedef dizin + WS + panel id + ikon. İptal: null. */

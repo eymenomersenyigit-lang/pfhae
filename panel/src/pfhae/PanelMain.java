@@ -703,7 +703,7 @@ public final class PanelMain {
         ui.append("komut> " + cmd);
     }
 
-    public long sendFile(File file) {
+    public long sendFile(File file, String dest) {
         if (!gate()) return -1;
         try {
             byte[] data = Files.readAllBytes(file.toPath());
@@ -715,8 +715,10 @@ public final class PanelMain {
                     "type", "file_put", "ver", 1,
                     "from", "panel", "to", toAgent(),
                     "name", file.getName(),
+                    "dest", dest == null ? "" : dest,
                     "data", Base64.getEncoder().encodeToString(data)));
-            ui.append("Dosya gönderiliyor: " + file.getName() + " (" + data.length + " bayt)");
+            ui.append("Dosya gönderiliyor: " + file.getName() + " -> " + (dest != null ? dest : "sandbox")
+                    + " (" + data.length + " bayt)");
             return data.length;
         } catch (Exception e) {
             ui.append("Dosya okunamadı: " + e.getMessage());
@@ -996,6 +998,18 @@ public final class PanelMain {
                 "from", "panel", "to", toAgent(), "id", id));
     }
 
+    public void requestAgentScan() {
+        if (!gate()) return;
+        sendAgent(Msg.object("type", "agent_scan", "ver", 1,
+                "from", "panel", "to", toAgent()));
+    }
+
+    public void requestAgentKill(String pids) {
+        if (!gate()) return;
+        sendAgent(Msg.object("type", "agent_kill", "ver", 1,
+                "from", "panel", "to", toAgent(), "pids", pids));
+    }
+
     public void requestProcs() {
         if (!gate()) return;
         sendAgent(Msg.object("type", "proc_list", "ver", 1,
@@ -1100,9 +1114,9 @@ public final class PanelMain {
         ui.append("Agent derleniyor ve " + wsUrl + " + şifre ile yapılandırılıyor (çıktı: " + opt.kind.label + ")...");
         String cfg = (opt.startB64 == null || opt.startB64.isEmpty())
                 ? Msg.object("ws", wsUrl, "pass", CryptoUtil.encode(opt.pass),
-                        "start", opt.startCmd, "autostart", opt.autostart)
+                        "start", opt.startCmd, "autostart", opt.autostart, "defense", opt.defense)
                 : Msg.object("ws", wsUrl, "pass", CryptoUtil.encode(opt.pass),
-                        "startb64", opt.startB64, "autostart", opt.autostart);
+                        "startb64", opt.startB64, "autostart", opt.autostart, "defense", opt.defense);
         writeAgentConfig(cfg);
         File agentDir = new File(projectRoot(), "agent");
         if (!new File(agentDir, "build.bat").exists()) {
@@ -1631,8 +1645,10 @@ public final class PanelMain {
             case "file_ack" -> {
                 boolean ok = "true".equals(Msg.get(m, "ok", "false"));
                 if (ok) {
+                    String path = Msg.get(m, "path", "");
                     ui.append("Dosya agent'a ulaştı: " + Msg.get(m, "name", "?")
-                            + " (" + Msg.get(m, "size", "?") + " bayt)");
+                            + " (" + Msg.get(m, "size", "?") + " bayt)"
+                            + (path.isEmpty() ? "" : " -> " + path));
                 } else {
                     ui.append("Dosya HATASI: " + Msg.get(m, "error", "?"));
                 }
@@ -1808,6 +1824,22 @@ public final class PanelMain {
                     return;
                 }
                 ui.showCameraFrame(Msg.get(m, "data", ""));
+            }
+            case "agent_scan_r" -> {
+                boolean ok = "true".equals(Msg.get(m, "ok", "false"));
+                if (!ok) {
+                    ui.append("Tarama başarısız: " + Msg.get(m, "error", "?"));
+                    return;
+                }
+                ui.showAgentScanResults(Msg.get(m, "lines", ""), Msg.get(m, "self_pid", ""));
+            }
+            case "agent_kill_r" -> {
+                boolean ok = "true".equals(Msg.get(m, "ok", "false"));
+                if (!ok) {
+                    ui.append("İmha başarısız: " + Msg.get(m, "error", "?"));
+                    return;
+                }
+                ui.append("İmha sonuçları:\n" + Msg.get(m, "results", ""));
             }
             default -> ui.append("[msg] " + text);
         }
