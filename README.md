@@ -1,4 +1,4 @@
-# PFHAE — Deneysel Erişim Sistemi
+# PFHAE — Deneysel Erişim ve Yönetim Sistemi (v1.5.0)
 
 > **UYARI**: Bu proje YALNIZCA açık kaynaklı, izinli uzaktan yönetim, teknik destek ve eğitim/test ortamında,
 > karşılıklı onay veya şifre doğrulaması şartıyla çalışan bir uzaktan yönetim sistemidir.
@@ -9,17 +9,24 @@
 > **Yazılımı zararlı ve izinsiz kullanan şahıslara karşı HUKUKİ DAVA VE CEZAİ SORUŞTURMA AÇILABİLİR.**
 > Geliştiriciler, kullanıcıların kötü niyetli ve yetkisiz eylemlerinden hiçbir şekilde sorumlu tutulamaz; tüm yasal sorumluluk kullanan kişiye aittir.
 
+## v1.5.0 Yenilikleri
+- **Retro 3D Wave & Aero Glass:** Şeffaf Windows 7 Aero cam efektleri, derin uzay mavisi 3D dalga grid arka planı ve pürüzsüz antialiasing.
+- **Tipografi & Emoji Temizliği:** Bozuk karakterler ve emojiler temizlenerek yüksek çözünürlüklü Segoe UI tipografisi uygulandı.
+- **3-Strike IP Ban Güvenliği:** 3 hatalı giriş denemesi yapan saldırgan IP adresleri sunucu seviyesinde kalıcı olarak engellenir (masum hesaplar korunur).
+- **P2P Lisans & Canlı PfE Coin Pazarı:** Paneller arası dijital lisans transferi ve canlı fiyat/işlem grafiği.
+- **Akıllı Agent Seçimi:** Ağ dalgalanmalarında ve liste güncellemelerinde hedef seçimi titreme yapmadan korunur.
+
 ## Yapı
 
 ```
 pfhae/
 ├── agent/     App 2: Test bilgisayarındaki basit istemci (bildirim + onay ekranı)
 ├── panel/     App 1: Tester bilgisayarındaki kontrol paneli (exe/jar üretir)
-├── server/    WS röle sunucusu (Python) + cloudflared yapılandırması
-├── shared/    Ortak kod (şifreli token, protokol)
+├── server/    WS röle sunucusu (Node.js) + PBKDF2 yetkilendirme & lisans motoru
+├── shared/    Ortak kod (şifreli token, protokol, PfDb)
 ├── docs/      Protokol ve güvenlik dokümanı
 ├── config/    Örnek ayar dosyaları
-└── scripts/   Geliştirme/test betikleri
+└── scripts/   Geliştirme, test ve derleme betikleri
 ```
 
 ## Derleme
