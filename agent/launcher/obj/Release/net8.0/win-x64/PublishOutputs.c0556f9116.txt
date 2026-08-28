@@ -1,2 +1,0 @@
-C:\Users\eymen\OneDrive\Desktop\pfhae\agent\dist\test_aot\pfhae-agent.pdb
-C:\Users\eymen\OneDrive\Desktop\pfhae\agent\dist\test_aot\pfhae-agent.exe

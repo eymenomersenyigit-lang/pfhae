@@ -67,22 +67,29 @@ public final class FsBrowserPanel extends JPanel {
     public FsBrowserPanel(PanelMain app) {
         this.app = app;
         setLayout(new BorderLayout(6, 6));
+        setOpaque(false);
 
         // ---- gezinti çubuğu ----
         JToolBar bar = new JToolBar();
+        bar.setOpaque(false);
         bar.setFloatable(false);
         backBtn.setToolTipText("Geri");
         backBtn.setEnabled(false);
         backBtn.addActionListener(e -> back());
+        PanelUI.styleAero(backBtn);
         fwdBtn.setToolTipText("İleri");
         fwdBtn.setEnabled(false);
         fwdBtn.addActionListener(e -> forward());
+        PanelUI.styleAero(fwdBtn);
         upBtn.setToolTipText("Üst klasör");
         upBtn.addActionListener(e -> navigate(parentPath));
+        PanelUI.styleAero(upBtn);
         homeBtn.setToolTipText("Kök (sürücüler)");
         homeBtn.addActionListener(e -> refreshRoot());
+        PanelUI.styleAero(homeBtn);
         refreshBtn.setToolTipText("Yenile");
         refreshBtn.addActionListener(e -> requestRefresh());
+        PanelUI.styleAero(refreshBtn);
         bar.add(backBtn);
         bar.add(fwdBtn);
         bar.add(upBtn);
@@ -92,38 +99,50 @@ public final class FsBrowserPanel extends JPanel {
         getBtn.setToolTipText("Seçili dosyayı indir");
         getBtn.setEnabled(false);
         getBtn.addActionListener(e -> downloadSelected());
+        PanelUI.styleAero(getBtn);
         bar.add(getBtn);
         bar.addSeparator();
         dirSelBtn.setToolTipText("Ondaki dosyalara göz at");
         dirSelBtn.setEnabled(false);
         dirSelBtn.addActionListener(e -> openSelectedDir());
+        PanelUI.styleAero(dirSelBtn);
         bar.add(dirSelBtn);
         bar.addSeparator();
         newDirBtn.setToolTipText("Seçili klasörün altına yeni klasör oluştur");
         newDirBtn.setEnabled(false);
         newDirBtn.addActionListener(e -> createNewDir());
+        PanelUI.styleAero(newDirBtn);
         bar.add(newDirBtn);
         deleteBtn.setToolTipText("Seçili dosya/klasörü sil");
         deleteBtn.setEnabled(false);
         deleteBtn.addActionListener(e -> deleteSelected());
+        PanelUI.styleAero(deleteBtn);
         bar.add(deleteBtn);
 
         JPanel north = new JPanel(new BorderLayout(2, 2));
+        north.setOpaque(false);
         north.add(bar, BorderLayout.NORTH);
 
+        crumbRow.setOpaque(false);
         crumbRow.setBorder(BorderFactory.createEmptyBorder(0, 2, 0, 2));
         JScrollPane crumbScroll = new JScrollPane(crumbRow,
                 ScrollPaneConstants.VERTICAL_SCROLLBAR_NEVER,
                 ScrollPaneConstants.HORIZONTAL_SCROLLBAR_AS_NEEDED);
+        crumbScroll.setOpaque(false);
+        crumbScroll.getViewport().setOpaque(false);
         crumbScroll.setBorder(BorderFactory.createEmptyBorder());
         crumbScroll.getViewport().setPreferredSize(new Dimension(0, 26));
 
         JPanel pathRow = new JPanel(new BorderLayout(4, 2));
+        pathRow.setOpaque(false);
         pathField.setToolTipText("Yol yazıp Enter / 'Git' — ör. C:\\Users");
+        PanelUI.styleGlassInput(pathField);
         pathField.addActionListener(e -> navigate(pathField.getText().trim()));
         goBtn.addActionListener(e -> navigate(pathField.getText().trim()));
+        PanelUI.styleAero(goBtn);
         pathRow.add(crumbScroll, BorderLayout.NORTH);
         JPanel pathLine = new JPanel(new BorderLayout(4, 0));
+        pathLine.setOpaque(false);
         pathLine.add(pathField, BorderLayout.CENTER);
         pathLine.add(goBtn, BorderLayout.EAST);
         pathRow.add(pathLine, BorderLayout.SOUTH);
@@ -133,6 +152,9 @@ public final class FsBrowserPanel extends JPanel {
 
         // ---- sol: hızlı yerler ----
         sideList = new JList<>(sideModel);
+        sideList.setOpaque(true);
+        sideList.setBackground(new Color(10, 18, 30));
+        sideList.setForeground(new Color(230, 242, 255));
         sideList.setBorder(BorderFactory.createEmptyBorder(4, 4, 4, 4));
         sideList.setSelectionMode(ListSelectionModel.SINGLE_SELECTION);
         sideList.addListSelectionListener(e -> {
@@ -144,14 +166,24 @@ public final class FsBrowserPanel extends JPanel {
         });
         JScrollPane sideScroll = new JScrollPane(sideList);
         sideScroll.setPreferredSize(new Dimension(150, 0));
-        sideScroll.setBorder(BorderFactory.createTitledBorder("Hızlı Yerler"));
+        sideScroll.setBorder(BorderFactory.createTitledBorder(
+                BorderFactory.createLineBorder(new Color(0, 140, 240, 80)),
+                "Hızlı Yerler", 0, 0, null, new Color(180, 215, 255)));
+        PanelUI.makeGlassScroll(sideScroll);
         add(sideScroll, BorderLayout.WEST);
 
         // ---- tablo ----
+        table.setOpaque(true);
+        table.setBackground(new Color(10, 18, 30));
+        table.setForeground(new Color(230, 242, 255));
+        table.getTableHeader().setOpaque(true);
+        table.getTableHeader().setBackground(new Color(14, 24, 40));
+        table.getTableHeader().setForeground(new Color(210, 230, 255));
+        table.getTableHeader().setBorder(BorderFactory.createMatteBorder(0, 0, 1, 0, new Color(0, 140, 240, 80)));
         table.getTableHeader().setReorderingAllowed(false);
         table.setSelectionMode(ListSelectionModel.SINGLE_SELECTION);
         table.setShowVerticalLines(false);
-        table.setRowHeight(Math.max(20, table.getRowHeight()));
+        table.setRowHeight(Math.max(22, table.getRowHeight()));
         table.getColumnModel().getColumn(0).setPreferredWidth(260);
         table.getColumnModel().getColumn(1).setPreferredWidth(60);
         table.getColumnModel().getColumn(2).setPreferredWidth(80);
@@ -163,18 +195,26 @@ public final class FsBrowserPanel extends JPanel {
             public Component getTableCellRendererComponent(JTable t, Object v, boolean sel, boolean focus,
                                                            int r, int c) {
                 Component comp = super.getTableCellRendererComponent(t, v, sel, focus, r, c);
+                if (comp instanceof JComponent jc) {
+                    jc.setOpaque(true);
+                    if (sel) {
+                        jc.setBackground(new Color(0, 110, 200));
+                        jc.setForeground(Color.WHITE);
+                    } else {
+                        jc.setBackground(r % 2 == 0 ? new Color(10, 18, 30) : new Color(13, 22, 36));
+                        jc.setForeground(new Color(230, 242, 255));
+                    }
+                }
                 int m = t.convertRowIndexToModel(r);
                 if (c == 0 && m >= 0 && m < rows.size()) {
                     Row row = rows.get(m);
-                    if (comp instanceof JLabel) {
-                        JLabel lab = (JLabel) comp;
+                    if (comp instanceof JLabel lab) {
                         lab.setIcon("D".equals(row.type) ? folderIcon()
                                 : ("C".equals(row.type) ? driveIcon() : fileIcon()));
                     }
                 }
                 if (c == 1 && m >= 0 && m < rows.size()) {
-                    if (comp instanceof JLabel) {
-                        JLabel lab = (JLabel) comp;
+                    if (comp instanceof JLabel lab) {
                         lab.setText("D".equals(rows.get(m).type) ? "Klasör" : "Dosya");
                     }
                 }
@@ -209,9 +249,10 @@ public final class FsBrowserPanel extends JPanel {
         });
 
         JScrollPane tableScroll = new JScrollPane(table);
-        tableScroll.setBorder(BorderFactory.createEmptyBorder());
+        PanelUI.makeGlassScroll(tableScroll);
         add(tableScroll, BorderLayout.CENTER);
 
+        status.setForeground(new Color(200, 220, 245));
         status.setBorder(BorderFactory.createEmptyBorder(2, 6, 2, 6));
         add(status, BorderLayout.SOUTH);
     }

@@ -1,11 +1,11 @@
 # Build artifacts
-*/out/
-*/dist/
-*/exe/
+**/out/
+**/dist/
+**/exe/
 *.class
 *.jar
-*/bin/
-*/obj/
+**/bin/
+**/obj/
 
 # Runtime sandbox / downloads
 agent/sandbox/
@@ -14,12 +14,22 @@ panel/downloads/
 # Test logs
 scripts/_*.log
 
-# Server runtime
+# Server runtime & encrypted stores
 server/cache/*
 !server/cache/.gitkeep
 server/*.log
 server/node_modules/
 server/package-lock.json
+server/accounts.db
+server/certs/acct.key
+
+# Panel & Agent local stores / secrets
+panel/pfe.db
+panel/account.txt
+panel/pass.txt
+panel/machines.txt
+agent/pass.txt
+agent/agent.json
 
 # Local config with real endpoints
 config/settings.json

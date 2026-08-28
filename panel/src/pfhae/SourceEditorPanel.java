@@ -71,42 +71,60 @@ public final class SourceEditorPanel extends JPanel {
         JTextPane p = new JTextPane();
         StyledDocument d = p.getStyledDocument();
         DEFAULT_S = d.addStyle("default", null);
-        StyleConstants.setForeground(DEFAULT_S, Color.BLACK);
+        StyleConstants.setForeground(DEFAULT_S, new Color(230, 242, 255));
         KW_S = d.addStyle("kw", null);
-        StyleConstants.setForeground(KW_S, new Color(0, 0, 192));
+        StyleConstants.setForeground(KW_S, new Color(86, 156, 214));
         StyleConstants.setBold(KW_S, true);
         STR_S = d.addStyle("str", null);
-        StyleConstants.setForeground(STR_S, new Color(163, 21, 21));
+        StyleConstants.setForeground(STR_S, new Color(206, 145, 120));
         CMT_S = d.addStyle("cmt", null);
-        StyleConstants.setForeground(CMT_S, new Color(0, 128, 0));
+        StyleConstants.setForeground(CMT_S, new Color(106, 153, 85));
         CMT_S.addAttribute(StyleConstants.Italic, Boolean.TRUE);
         NUM_S = d.addStyle("num", null);
-        StyleConstants.setForeground(NUM_S, new Color(9, 134, 88));
+        StyleConstants.setForeground(NUM_S, new Color(181, 206, 168));
         ANN_S = d.addStyle("ann", null);
-        StyleConstants.setForeground(ANN_S, new Color(43, 145, 175));
+        StyleConstants.setForeground(ANN_S, new Color(78, 201, 176));
     }
 
     public SourceEditorPanel(PanelMain app) {
         super(new BorderLayout());
+        setOpaque(true);
+        setBackground(new Color(11, 19, 34));
         this.app = app;
         this.doc = editor.getStyledDocument();
 
         rootNode = new DefaultMutableTreeNode("Kaynaklar");
         treeModel = new DefaultTreeModel(rootNode);
         tree = new JTree(treeModel);
+        tree.setOpaque(true);
+        tree.setBackground(new Color(14, 23, 38));
+        tree.setForeground(new Color(230, 242, 255));
         tree.setRootVisible(false);
         tree.setShowsRootHandles(true);
 
+        javax.swing.tree.DefaultTreeCellRenderer treeRend = new javax.swing.tree.DefaultTreeCellRenderer();
+        treeRend.setBackgroundNonSelectionColor(new Color(14, 23, 38));
+        treeRend.setBackgroundSelectionColor(new Color(0, 110, 200));
+        treeRend.setTextNonSelectionColor(new Color(230, 242, 255));
+        treeRend.setTextSelectionColor(Color.WHITE);
+        treeRend.setBorderSelectionColor(new Color(0, 180, 255));
+        tree.setCellRenderer(treeRend);
+
+        editor.setOpaque(true);
+        editor.setBackground(new Color(10, 17, 28));
+        editor.setForeground(new Color(230, 242, 255));
+        editor.setCaretColor(Color.WHITE);
         editor.setFont(new Font(Font.MONOSPACED, Font.PLAIN, 13));
         editor.getDocument().putProperty(javax.swing.text.PlainDocument.tabSizeAttribute, 4);
         editorStatus.setBorder(BorderFactory.createEmptyBorder(2, 6, 2, 6));
-        editorStatus.setForeground(new Color(60, 60, 60));
+        editorStatus.setForeground(new Color(180, 210, 245));
 
         hlTimer.setRepeats(false);
 
         JScrollPane editorScroll = new JScrollPane(editor);
         editorScroll.setRowHeaderView(lineNumbers);
         editorScroll.getViewport().addChangeListener(e -> lineNumbers.repaint());
+        PanelUI.makeGlassScroll(editorScroll);
 
         doc.addDocumentListener(new DocumentListener() {
             @Override
@@ -117,13 +135,24 @@ public final class SourceEditorPanel extends JPanel {
             public void changedUpdate(DocumentEvent e) { changed(); }
         });
 
+        JScrollPane treeScroll = new JScrollPane(tree);
+        PanelUI.makeGlassScroll(treeScroll);
+
         JSplitPane split = new JSplitPane(JSplitPane.HORIZONTAL_SPLIT,
-                new JScrollPane(tree), editorScroll);
+                treeScroll, editorScroll);
+        split.setOpaque(true);
+        split.setBackground(new Color(11, 19, 34));
         split.setDividerLocation(280);
         split.setResizeWeight(0.0);
 
         JToolBar bar = new JToolBar();
+        bar.setOpaque(true);
+        bar.setBackground(new Color(14, 23, 38));
         bar.setFloatable(false);
+        PanelUI.styleAero(saveBtn);
+        PanelUI.styleAero(agentBuildBtn);
+        PanelUI.styleAero(panelBuildBtn);
+        PanelUI.styleAero(refreshBtn);
         bar.add(saveBtn);
         bar.addSeparator();
         bar.add(agentBuildBtn);
@@ -132,6 +161,8 @@ public final class SourceEditorPanel extends JPanel {
         bar.add(refreshBtn);
 
         JPanel south = new JPanel(new BorderLayout());
+        south.setOpaque(true);
+        south.setBackground(new Color(11, 19, 34));
         south.add(editorStatus, BorderLayout.NORTH);
 
         add(bar, BorderLayout.NORTH);
@@ -314,7 +345,7 @@ public final class SourceEditorPanel extends JPanel {
         LineNumberView() {
             setPreferredSize(new Dimension(44, 0));
             setOpaque(true);
-            setBackground(new Color(240, 240, 240));
+            setBackground(new Color(14, 23, 38));
         }
 
         @Override
@@ -328,14 +359,14 @@ public final class SourceEditorPanel extends JPanel {
             int end = Math.min(total, (clip.y + clip.height) / lineHeight + 1);
             g.setColor(getBackground());
             g.fillRect(clip.x, clip.y, clip.width, clip.height);
-            g.setColor(new Color(120, 120, 120));
+            g.setColor(new Color(100, 135, 175));
             int width = getWidth();
             for (int i = start; i < end; i++) {
                 String num = String.valueOf(i + 1);
                 g.setFont(fnFont);
                 g.drawString(num, width - 8 - fm.stringWidth(num), (int) ((i + 1) * lineHeight) - 4);
             }
-            g.setColor(new Color(200, 200, 200));
+            g.setColor(new Color(25, 55, 90));
             g.drawLine(width - 1, clip.y, width - 1, clip.y + clip.height);
         }
 

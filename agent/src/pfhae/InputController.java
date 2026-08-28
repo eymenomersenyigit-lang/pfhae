@@ -72,6 +72,25 @@ public final class InputController {
         }
     }
 
+    /** Sürükleme/uzun basma için: butonu basılı tutar (move sonrasında release gelene dek). */
+    public void press(String button) throws Exception {
+        Robot r = robot();
+        switch (button == null ? "left" : button) {
+            case "right" -> r.mousePress(InputEvent.BUTTON3_DOWN_MASK);
+            case "middle" -> r.mousePress(InputEvent.BUTTON2_DOWN_MASK);
+            default -> r.mousePress(InputEvent.BUTTON1_DOWN_MASK);
+        }
+    }
+
+    public void release(String button) throws Exception {
+        Robot r = robot();
+        switch (button == null ? "left" : button) {
+            case "right" -> r.mouseRelease(InputEvent.BUTTON3_DOWN_MASK);
+            case "middle" -> r.mouseRelease(InputEvent.BUTTON2_DOWN_MASK);
+            default -> r.mouseRelease(InputEvent.BUTTON1_DOWN_MASK);
+        }
+    }
+
     public void wheel(int amount) throws Exception {
         robot().mouseWheel(amount);
         ui.append("tekerlek: " + amount);
@@ -80,17 +99,46 @@ public final class InputController {
     // ---------- klavye ----------
 
     public void type(String text) throws Exception {
-        if (text == null) return;
+        if (text == null || text.isEmpty()) return;
         Robot r = robot();
+        boolean hasComplex = false;
         for (char c : text.toCharArray()) {
-            KeySpec spec = CHAR_MAP.get(c);
-            if (spec == null) {
-                typeChar(r, c);
-            } else {
-                if (spec.shift) r.keyPress(KeyEvent.VK_SHIFT);
-                r.keyPress(spec.code);
-                r.keyRelease(spec.code);
-                if (spec.shift) r.keyRelease(KeyEvent.VK_SHIFT);
+            if (!CHAR_MAP.containsKey(c)) {
+                hasComplex = true;
+                break;
+            }
+        }
+        if (!hasComplex) {
+            for (char c : text.toCharArray()) {
+                KeySpec spec = CHAR_MAP.get(c);
+                if (spec != null) {
+                    if (spec.shift) r.keyPress(KeyEvent.VK_SHIFT);
+                    r.keyPress(spec.code);
+                    r.keyRelease(spec.code);
+                    if (spec.shift) r.keyRelease(KeyEvent.VK_SHIFT);
+                }
+            }
+        } else {
+            // Türkçe / Unicode karakterler (ç, ğ, ı, ö, ş, ü, İ vb.) için pano (clipboard) + Ctrl+V aktarımı
+            // Robot.keyPress geçersiz karakter kodu (Invalid key code) hatası vermez; metin anında doğru yazılır.
+            try {
+                java.awt.datatransfer.StringSelection sel = new java.awt.datatransfer.StringSelection(text);
+                Toolkit.getDefaultToolkit().getSystemClipboard().setContents(sel, sel);
+                r.setAutoDelay(10);
+                r.keyPress(KeyEvent.VK_CONTROL);
+                r.keyPress(KeyEvent.VK_V);
+                r.keyRelease(KeyEvent.VK_V);
+                r.keyRelease(KeyEvent.VK_CONTROL);
+            } catch (Exception e) {
+                for (char c : text.toCharArray()) {
+                    KeySpec spec = CHAR_MAP.get(c);
+                    if (spec != null) {
+                        if (spec.shift) r.keyPress(KeyEvent.VK_SHIFT);
+                        r.keyPress(spec.code);
+                        r.keyRelease(spec.code);
+                        if (spec.shift) r.keyRelease(KeyEvent.VK_SHIFT);
+                    }
+                }
             }
         }
     }
@@ -105,19 +153,22 @@ public final class InputController {
             return;
         }
         if (n.length() == 1) {
-            typeChar(robot(), n.charAt(0));
+            type(n);
         }
     }
 
     private static void typeChar(Robot r, char c) {
-        if (Character.isUpperCase(c)) {
-            r.keyPress(KeyEvent.VK_SHIFT);
-            r.keyPress(c);
-            r.keyRelease(c);
-            r.keyRelease(KeyEvent.VK_SHIFT);
-        } else {
-            r.keyPress(c);
-            r.keyRelease(c);
+        try {
+            if (Character.isUpperCase(c)) {
+                r.keyPress(KeyEvent.VK_SHIFT);
+                r.keyPress(c);
+                r.keyRelease(c);
+                r.keyRelease(KeyEvent.VK_SHIFT);
+            } else {
+                r.keyPress(c);
+                r.keyRelease(c);
+            }
+        } catch (Exception ignored) {
         }
     }
 
@@ -143,10 +194,14 @@ public final class InputController {
     }
 
     private Shot shot(int monitorIndex, int maxW, float quality, boolean allowGdi) throws Exception {
-        Robot r = robot();
-        int idx = Math.max(0, monitorIndex);
         java.awt.GraphicsDevice[] devs = java.awt.GraphicsEnvironment
                 .getLocalGraphicsEnvironment().getScreenDevices();
+        // Sanal görüntü: hiç ekran yoksa (headless / kilitli oturum) yazılımsal sanal masaüstü üret.
+        if (devs == null || devs.length == 0) {
+            return virtualShot(maxW, quality);
+        }
+        Robot r = robot();
+        int idx = Math.max(0, monitorIndex);
         java.awt.GraphicsDevice gd = (idx < devs.length) ? devs[idx] : devs[0];
         Rectangle rect = gd.getDefaultConfiguration().getBounds();
         monX = rect.x;
@@ -180,6 +235,52 @@ public final class InputController {
         boolean blank = isBlank(img);
         String b64 = encodeJpeg(img, quality);
         return new Shot(b64, blank);
+    }
+
+    /**
+     * Sanal görüntü: fiziksel monitör yoksa (headless oturum) operatörün görmesi için
+     * yazılımsal bir sanal masaüstü üretilir. İçeriği saat ve durumla çizilir; böylece
+     * canlı yayın hiçbir zaman tamamen boş kalmaz.
+     */
+    public static boolean isHeadless() {
+        try {
+            var devs = java.awt.GraphicsEnvironment.getLocalGraphicsEnvironment().getScreenDevices();
+            return devs == null || devs.length == 0;
+        } catch (Throwable t) {
+            return true;
+        }
+    }
+
+    private Shot virtualShot(int maxW, float quality) throws Exception {
+        int sw = Math.min(maxW, 1280);
+        int sh = Math.max(320, sw * 9 / 16);
+        BufferedImage img = new BufferedImage(sw, sh, BufferedImage.TYPE_INT_RGB);
+        Graphics2D g = img.createGraphics();
+        java.awt.RenderingHints rh = new java.awt.RenderingHints(
+                java.awt.RenderingHints.KEY_ANTIALIASING, java.awt.RenderingHints.VALUE_ANTIALIAS_ON);
+        g.setRenderingHints(rh);
+        java.awt.LinearGradientPaint bg = new java.awt.LinearGradientPaint(
+                new java.awt.geom.Point2D.Float(0, 0), new java.awt.geom.Point2D.Float(sw, sh),
+                new float[]{0f, 1f},
+                new java.awt.Color[]{new java.awt.Color(18, 22, 36), new java.awt.Color(30, 42, 72)});
+        g.setPaint(bg);
+        g.fillRect(0, 0, sw, sh);
+        g.setColor(new java.awt.Color(90, 160, 255));
+        g.setFont(new java.awt.Font("Segoe UI", java.awt.Font.BOLD, Math.max(22, sw / 28)));
+        g.drawString("PFHAE — Sanal Görüntü (headless)", 24, 56);
+        g.setColor(new java.awt.Color(200, 210, 230));
+        g.setFont(new java.awt.Font("Segoe UI", java.awt.Font.PLAIN, Math.max(13, sw / 55)));
+        java.text.SimpleDateFormat sdf = new java.text.SimpleDateFormat("yyyy-MM-dd HH:mm:ss");
+        g.drawString("Fiziksel monitör yok. Yazılımsal sanal masaüstü etkin.", 24, 96);
+        g.drawString("Zaman: " + sdf.format(new java.util.Date()), 24, 124);
+        g.drawString("Agent çalışıyor — komutlar, dosya işlemi ve terminal kullanılabilir.", 24, 152);
+        g.setColor(new java.awt.Color(255, 90, 110));
+        g.fillRoundRect(24, sh - 60, 220, 34, 10, 10);
+        g.setColor(java.awt.Color.WHITE);
+        g.drawString("SANAL MASAÜSTÜ (yalnızca yazılımsal)", 40, sh - 36);
+        g.dispose();
+        String b64 = encodeJpeg(img, quality);
+        return new Shot(b64, false);
     }
 
     /** Matematiksel monitör sayısı (1'den az değil). */

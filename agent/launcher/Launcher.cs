@@ -3,8 +3,10 @@ using System.Diagnostics;
 using System.IO;
 using System.IO.Compression;
 using System.Reflection;
+using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
+using System.Threading;
 
 /// <summary>
 /// PFHAE tek dosya başlatıcısı (agent ve panel için ortak).
@@ -21,6 +23,52 @@ internal static class Launcher
 {
     private static string jarResource;
     private static string buildkitResource;
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct MARGINS
+    {
+        public int cxLeftWidth;
+        public int cxRightWidth;
+        public int cyTopHeight;
+        public int cyBottomHeight;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct AccentPolicy
+    {
+        public int AccentState;
+        public int AccentFlags;
+        public uint GradientColor;
+        public int AnimationId;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct WindowCompositionAttributeData
+    {
+        public int Attribute;
+        public IntPtr Data;
+        public int SizeOfData;
+    }
+
+    private delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
+
+    [DllImport("dwmapi.dll")]
+    private static extern int DwmExtendFrameIntoClientArea(IntPtr hwnd, ref MARGINS margins);
+
+    [DllImport("dwmapi.dll")]
+    private static extern int DwmSetWindowAttribute(IntPtr hwnd, int attr, ref int attrValue, int attrSize);
+
+    [DllImport("user32.dll")]
+    private static extern int SetWindowCompositionAttribute(IntPtr hwnd, ref WindowCompositionAttributeData data);
+
+    [DllImport("user32.dll")]
+    private static extern bool EnumWindows(EnumWindowsProc enumProc, IntPtr lParam);
+
+    [DllImport("user32.dll")]
+    private static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);
+
+    [DllImport("user32.dll", SetLastError = true, CharSet = CharSet.Auto)]
+    private static extern int GetWindowText(IntPtr hWnd, StringBuilder lpString, int nMaxCount);
 
     /// <summary>Gömülü <c>.jar</c> kaynağını bulur (agent.jar / panel.jar / ...).</summary>
     private static string FindJarResource(Assembly asm)
@@ -50,6 +98,45 @@ internal static class Launcher
                 while ((n = s.Read(buf, 0, buf.Length)) > 0) fs.Write(buf, 0, n);
             }
         }
+    }
+
+    private static void EnableNativeDwmGlass(IntPtr hwnd)
+    {
+        try
+        {
+            // 1. Dark Mode Başlık Çubuğu (Windows 10/11)
+            int darkMode = 1;
+            DwmSetWindowAttribute(hwnd, 20 /* DWMWA_USE_IMMERSIVE_DARK_MODE */, ref darkMode, sizeof(int));
+            DwmSetWindowAttribute(hwnd, 19 /* DWMWA_USE_IMMERSIVE_DARK_MODE_BEFORE_20H1 */, ref darkMode, sizeof(int));
+
+            // 2. Windows 11 Gerçek Acrylic / Mica Cam Arka Planı (DWMWA_SYSTEMBACKDROP_TYPE = 38)
+            int backdropAcrylic = 3; // DWMSBT_TRANSIENTWINDOW (Acrylic Cam Bulanıklığı)
+            DwmSetWindowAttribute(hwnd, 38 /* DWMWA_SYSTEMBACKDROP_TYPE */, ref backdropAcrylic, sizeof(int));
+
+            // 3. Çerçeveyi pencere içine uzat (Windows 7 Aero Glass / Windows 10/11 DWM)
+            MARGINS margins = new MARGINS { cxLeftWidth = -1, cxRightWidth = -1, cyTopHeight = -1, cyBottomHeight = -1 };
+            DwmExtendFrameIntoClientArea(hwnd, ref margins);
+
+            // 4. Windows 10 SetWindowCompositionAttribute (Acrylic Blur Behind)
+            AccentPolicy policy = new AccentPolicy
+            {
+                AccentState = 4, // ACCENT_ENABLE_ACRYLICBLURBEHIND
+                AccentFlags = 2,
+                GradientColor = 0x99110B04 // Derin Gece Mavisi Cam Tonu
+            };
+            int accentStructSize = Marshal.SizeOf(policy);
+            IntPtr accentPtr = Marshal.AllocHGlobal(accentStructSize);
+            Marshal.StructureToPtr(policy, accentPtr, false);
+            WindowCompositionAttributeData data = new WindowCompositionAttributeData
+            {
+                Attribute = 19, // WCA_ACCENT_POLICY
+                Data = accentPtr,
+                SizeOfData = accentStructSize
+            };
+            SetWindowCompositionAttribute(hwnd, ref data);
+            Marshal.FreeHGlobal(accentPtr);
+        }
+        catch { }
     }
 
     private static int Main(string[] args)
@@ -138,7 +225,50 @@ internal static class Launcher
             psi.CreateNoWindow = true;
             psi.WorkingDirectory = baseDir;
             psi.Arguments = BuildArguments(args, agentJar);
-            Process.Start(psi);
+            Process proc = Process.Start(psi);
+
+            // Panel çalıştırıldığında yerel HWND'yi bularak DWM Acrylic/Aero Cam bulanıklığı uygula
+            if (proc != null && buildkitResource != null)
+            {
+                Thread glassThread = new Thread(() =>
+                {
+                    try
+                    {
+                        for (int attempt = 0; attempt < 80; attempt++)
+                        {
+                            Thread.Sleep(200);
+                            if (proc.HasExited) break;
+                            IntPtr foundHwnd = IntPtr.Zero;
+                            EnumWindows((hwnd, lParam) =>
+                            {
+                                GetWindowThreadProcessId(hwnd, out uint pid);
+                                if (pid == proc.Id)
+                                {
+                                    StringBuilder sb = new StringBuilder(256);
+                                    GetWindowText(hwnd, sb, 256);
+                                    string title = sb.ToString();
+                                    if (!string.IsNullOrEmpty(title) && title.Contains("PFHAE"))
+                                    {
+                                        foundHwnd = hwnd;
+                                        return false; // bulundu, döngüyü durdur
+                                    }
+                                }
+                                return true;
+                            }, IntPtr.Zero);
+
+                            if (foundHwnd != IntPtr.Zero)
+                            {
+                                EnableNativeDwmGlass(foundHwnd);
+                                break;
+                            }
+                        }
+                    }
+                    catch { }
+                });
+                glassThread.IsBackground = true;
+                glassThread.Start();
+            }
+
             return 0;
         }
         catch (Exception ex)

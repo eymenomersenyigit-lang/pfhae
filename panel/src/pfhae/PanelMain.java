@@ -38,6 +38,13 @@ public final class PanelMain {
     private final PanelUI ui;
     private final AtomicReference<WebSocket> wsRef = new AtomicReference<>();
     private String token = Token.raw();
+    // Faz 4/7 hesap: sunucu = otorite. Oturum token'ı panel'de şifreli saklanır.
+    private volatile String acctUser = "";
+    private volatile String acctDisplay = "";
+    private volatile String acctToken = "";
+    private final Path acctFile;
+    // Faz 7: şifreli .DB cüzdan/shop deposu (anahtar yalnızca kullanıcı parolasından)
+    private final PfDb db = new PfDb(Paths.get(System.getProperty("user.dir", ".")).resolve("panel").resolve("pfe.db"));
     private volatile boolean connected = false;
     private volatile boolean control = false;
     // Bağlantı canlılığı + otomatik yeniden bağlanma.
@@ -56,25 +63,38 @@ public final class PanelMain {
     private volatile Path pendingDownload;
     private volatile String pendingSessionPass = "";
     private volatile PullState pendingPull;
+    private volatile long memBalance = 0;
+    private final List<String> memLedger = new java.util.concurrent.CopyOnWriteArrayList<>();
 
     // Makine kayıt defteri (id -> bilgi; çevrimdışı olanlar da hatırlanır)
     private final Path machinesFile;
     private final Map<String, Machine> machines = new LinkedHashMap<>();
 
-    /** Panelin gördüğü bir makine. */
+    /** Panelin gördüğü bir makine (çevrimdışı ve çevrimiçi kaydedilir). */
     public static final class Machine {
         public final String id;
         public volatile String host;
         public volatile String ip;
         public volatile boolean online;
         public volatile long lastSeen;
+        public volatile String name = "";   // kullanıcı dostu agent adı / alias
+        public volatile boolean isPublic = false;
+        public volatile String owner = "";
         public Machine(String id, String host, String ip) {
             this.id = id; this.host = host; this.ip = ip;
+        }
+        public String getDisplayName() {
+            if (name != null && !name.trim().isEmpty()) return name.trim() + " (" + id + ")";
+            return id;
         }
     }
 
     public java.util.Collection<Machine> getMachines() {
         return machines.values();
+    }
+
+    public Machine getMachine(String id) {
+        return id == null ? null : machines.get(id);
     }
 
     // E2E (şifre doğrulama + uç-uca şifreleme)
@@ -111,6 +131,7 @@ public final class PanelMain {
         this.wsHistoryFile = Paths.get(System.getProperty("user.dir", ".")).resolve("panel").resolve("ws_history.txt");
         this.passFile = Paths.get(System.getProperty("user.dir", ".")).resolve("panel").resolve("agent_pass.txt");
         this.machinesFile = Paths.get(System.getProperty("user.dir", ".")).resolve("panel").resolve("machines.txt");
+        this.acctFile = Paths.get(System.getProperty("user.dir", ".")).resolve("panel").resolve("account.txt");
         try {
             Files.createDirectories(downloads);
         } catch (Exception ignored) {
@@ -118,6 +139,7 @@ public final class PanelMain {
         loadWsHistory();
         loadAccessPass();
         loadMachines();
+        loadAccount();
         rememberWs(wsUrl);
     }
 
@@ -210,34 +232,409 @@ public final class PanelMain {
         CryptoUtil.writeSecret(passFile, accessPass);
     }
 
-    // ---------- makine kayıt defteri (id|host|ip|unix-epoch) ----------
+    // ---------- makine kayıt defteri (id|host|ip|unix-epoch|name|isPublic|owner) ----------
 
     private void loadMachines() {
         try {
-            if (!Files.exists(machinesFile)) return;
-            for (String line : Files.readAllLines(machinesFile, StandardCharsets.UTF_8)) {
-                if (line.isBlank()) continue;
-                String[] p = line.split("\\|", -1);
-                if (p.length < 3) continue;
-                Machine mc = new Machine(p[0], p[1], p[2]);
-                if (p.length >= 4) mc.lastSeen = Long.parseLong(p[3]);
-                mc.online = false;
-                machines.putIfAbsent(mc.id, mc);
+            if (db.isOpen()) {
+                loadMachinesFromDb();
+            }
+            if (Files.exists(machinesFile)) {
+                for (String line : Files.readAllLines(machinesFile, StandardCharsets.UTF_8)) {
+                    if (line.isBlank()) continue;
+                    String[] p = line.split("\\|", -1);
+                    if (p.length < 3) continue;
+                    Machine mc = new Machine(p[0], p[1], p[2]);
+                    if (p.length >= 4) mc.lastSeen = Long.parseLong(p[3]);
+                    if (p.length >= 5) mc.name = p[4];
+                    if (p.length >= 6) mc.isPublic = "1".equals(p[5]);
+                    if (p.length >= 7) mc.owner = p[6];
+                    mc.online = false;
+                    machines.putIfAbsent(mc.id, mc);
+                }
             }
         } catch (Exception ignored) {
         }
     }
 
+    public void loadMachinesFromDb() {
+        if (!db.isOpen()) return;
+        Map<String, String> snap = db.snapshot();
+        for (String k : snap.keySet()) {
+            if (k.startsWith("agent.") && k.endsWith(".host")) {
+                String id = k.substring(6, k.length() - 5);
+                String host = snap.getOrDefault("agent." + id + ".host", "?");
+                String ip = snap.getOrDefault("agent." + id + ".ip", "?");
+                String name = snap.getOrDefault("agent." + id + ".name", "");
+                boolean isPub = "1".equals(snap.getOrDefault("agent." + id + ".isPublic", "0"));
+                String owner = snap.getOrDefault("agent." + id + ".owner", "");
+                long ls = 0;
+                try { ls = Long.parseLong(snap.getOrDefault("agent." + id + ".lastSeen", "0")); } catch (Exception ignored) {}
+                Machine mc = machines.get(id);
+                if (mc == null) {
+                    mc = new Machine(id, host, ip);
+                    machines.put(id, mc);
+                }
+                mc.host = host;
+                mc.ip = ip;
+                if (!name.isEmpty()) mc.name = name;
+                mc.isPublic = isPub;
+                mc.owner = owner;
+                mc.lastSeen = ls;
+            }
+        }
+    }
+
     private void saveMachines() {
         try {
+            if (db.isOpen()) {
+                for (Machine mc : machines.values()) {
+                    db.put("agent." + mc.id + ".host", mc.host);
+                    db.put("agent." + mc.id + ".ip", mc.ip);
+                    db.put("agent." + mc.id + ".name", mc.name);
+                    db.put("agent." + mc.id + ".isPublic", mc.isPublic ? "1" : "0");
+                    db.put("agent." + mc.id + ".owner", mc.owner);
+                    db.put("agent." + mc.id + ".lastSeen", Long.toString(mc.lastSeen));
+                }
+                db.persist();
+            }
             StringBuilder sb = new StringBuilder();
             for (Machine mc : machines.values()) {
                 sb.append(mc.id).append('|').append(mc.host).append('|').append(mc.ip)
-                        .append('|').append(mc.lastSeen).append('\n');
+                        .append('|').append(mc.lastSeen).append('|').append(mc.name)
+                        .append('|').append(mc.isPublic ? "1" : "0").append('|').append(mc.owner).append('\n');
             }
             Files.writeString(machinesFile, sb.toString(), StandardCharsets.UTF_8);
         } catch (Exception ignored) {
         }
+    }
+
+    // ---------- hesap (Faz 4/7): oturum token'ı şifreli saklanır ----------
+
+    private void loadAccount() {
+        try {
+            if (!Files.exists(acctFile)) return;
+            String raw = CryptoUtil.decode(Files.readString(acctFile, StandardCharsets.UTF_8));
+            String[] p = raw.split("\\|", -1);
+            if (p.length >= 2) {
+                acctUser = p[0];
+                acctToken = p[1];
+                if (p.length >= 3) acctDisplay = p[2];
+                if (p.length >= 4) {
+                    try { memBalance = Long.parseLong(p[3]); } catch (Exception ignored) {}
+                }
+            }
+        } catch (Exception ignored) {
+        }
+    }
+
+    private void saveAccount() {
+        try {
+            StringBuilder sb = new StringBuilder();
+            if (!acctUser.isEmpty()) {
+                sb.append(acctUser).append('|').append(acctToken).append('|').append(acctDisplay).append('|').append(memBalance);
+            }
+            if (acctFile.getParent() != null) Files.createDirectories(acctFile.getParent());
+            Files.writeString(acctFile, CryptoUtil.encode(sb.toString()), StandardCharsets.UTF_8);
+        } catch (Exception ignored) {
+        }
+    }
+
+    public String getAcctUser() { return acctUser; }
+    public String getAcctDisplay() { return acctDisplay.isEmpty() ? acctUser : acctDisplay; }
+    public boolean isLoggedIn() { return !acctToken.isEmpty(); }
+
+    /** Sunucu hesabıyla oturumu ayarlar (giriş/register sonrası). */
+    public void setAccount(String user, String display, String token2) {
+        acctUser = user == null ? "" : user;
+        acctDisplay = display == null ? "" : display;
+        acctToken = token2 == null ? "" : token2;
+        saveAccount();
+    }
+
+    public void logout() {
+        acctUser = "";
+        acctDisplay = "";
+        acctToken = "";
+        saveAccount();
+        if (ui != null) ui.lockPanelForLogin();
+    }
+
+    // ---------- Faz 7: şifreli .DB cüzdan + shop (lisans/slot ölçümü) ----------
+
+    public PfDb getDb() { return db; }
+
+    /** Şifreli .DB'yi kullanıcı parolasıyla açar (anahtar yalnızca paroladan türetilir). */
+    public boolean openDb(String pass) {
+        return db.open(pass);
+    }
+
+    public boolean closeDb() {
+        db.close();
+        return true;
+    }
+
+    public boolean dbOpen() { return db.isOpen(); }
+
+    /** Cüzdan bakiyesi (PfE iç operasyonel kredi). */
+    public long walletBalance() {
+        if (db.isOpen()) {
+            return db.getLong("wallet.balance", memBalance);
+        }
+        return memBalance;
+    }
+
+    /** Kredi ekle/çıkar; kayıt defterine işler. Negatif bakiyeye izin vermez. */
+    public boolean walletChange(long amount, String reason) {
+        long balance = walletBalance();
+        if (balance + amount < 0) return false;
+        memBalance = balance + amount;
+        memLedger.add(System.currentTimeMillis() + "|+" + amount + "|" + reason);
+        if (db.isOpen()) {
+            db.putLong("wallet.balance", memBalance);
+            long seq = db.getLong("ledger.seq", 0) + 1;
+            db.putLong("ledger.seq", seq);
+            db.put("ledger." + seq, System.currentTimeMillis() + "|+" + amount + "|" + reason);
+            db.persist();
+        }
+        ui.onBalanceUpdated(memBalance);
+        return true;
+    }
+
+    public String ledger() {
+        if (db.isOpen()) {
+            StringBuilder sb = new StringBuilder();
+            long n = db.getLong("ledger.seq", 0);
+            for (long i = 1; i <= n; i++) {
+                String v = db.get("ledger." + i, "");
+                if (!v.isEmpty()) sb.append(i).append(": ").append(v).append('\n');
+            }
+            if (sb.length() > 0) return sb.toString();
+        }
+        StringBuilder sb = new StringBuilder();
+        int i = 1;
+        for (String entry : memLedger) {
+            sb.append(i++).append(": ").append(entry).append('\n');
+        }
+        return sb.toString();
+    }
+
+    /** Shop ürünü (lisans/slot paketi) — normalde yapılandırma ile doldurulur. */
+    public void shopAdd(String sku, String title, long coins) {
+        if (!db.isOpen()) return;
+        long n = db.getLong("shop.seq", 0) + 1;
+        db.putLong("shop.seq", n);
+        db.put("shop." + n, sku + "|" + title + "|" + coins);
+        db.persist();
+    }
+
+    public String shopList() {
+        if (!db.isOpen()) return "";
+        StringBuilder sb = new StringBuilder();
+        long n = db.getLong("shop.seq", 0);
+        for (long i = 1; i <= n; i++) {
+            String v = db.get("shop." + i, "");
+            if (!v.isEmpty()) sb.append(i).append(": ").append(v).append('\n');
+        }
+        return sb.toString();
+    }
+
+    /** Shop'tan bir ürün "satın al" (bakiyeden düşer; metered lisans slotu). */
+    public boolean shopBuy(long index) {
+        if (!db.isOpen()) return false;
+        String item = db.get("shop." + index, "");
+        if (item.isEmpty()) return false;
+        String[] p = item.split("\\|", -1);
+        if (p.length < 3) return false;
+        long price = Long.parseLong(p[2].trim());
+        String sku = p[0], title = p[1];
+        if (!walletChange(-price, "satın al: " + sku + " " + title)) return false;
+        long own = db.getLong("owned.seq", 0) + 1;
+        db.putLong("owned.seq", own);
+        db.put("owned." + own, sku + "|" + title + "|" + System.currentTimeMillis());
+        db.persist();
+        return true;
+    }
+
+    public String ownedList() {
+        if (!db.isOpen()) return "";
+        StringBuilder sb = new StringBuilder();
+        long n = db.getLong("owned.seq", 0);
+        for (long i = 1; i <= n; i++) {
+            String v = db.get("owned." + i, "");
+            if (!v.isEmpty()) sb.append(i).append(": ").append(v).append('\n');
+        }
+        return sb.toString();
+    }
+
+    /** Hesap oturumu değişince yeniden bağlan (yeni acct token ile). */
+    public void reconnectNow() {
+        userDisconnect = false;
+        if (wsRef.get() != null) {
+            try { wsRef.get().sendClose(1000, "account"); } catch (Exception ignored) { }
+        }
+        wsRef.set(null);
+        connected = false;
+        ui.setConnectionState(false);
+        scheduleReconnect();
+    }
+
+    /** Agent'a kullanıcı dostu ad/alias ver (veritabanında kalıcı saklanır ve sunucuya iletilir). */
+    public void setAgentName(String agentId, String name) {
+        if (agentId == null || agentId.isEmpty()) return;
+        Machine mc = machines.get(agentId);
+        if (mc == null) {
+            mc = new Machine(agentId, "", "");
+            machines.put(agentId, mc);
+        }
+        mc.name = name == null ? "" : name.trim();
+        if (db.isOpen()) {
+            db.put("agent." + agentId + ".name", mc.name);
+            db.persist();
+        }
+        saveMachines();
+        if (connected && wsRef.get() != null) {
+            try {
+                wsRef.get().sendText(Msg.object("type", "agent_set_name", "from", "panel", "to", "server",
+                        "agent", agentId, "name", mc.name), true);
+            } catch (Exception ignored) {}
+        }
+        ui.refreshMachineList();
+        ui.append("Agent yeniden adlandırıldı: [" + agentId + "] -> " + mc.name);
+    }
+
+    /** Agent'ı herkese açık (public) veya özel (private) yap. Sunucu bağlantısı zorunludur. */
+    public void toggleAgentPublic(String agentId, boolean isPublic) {
+        if (agentId == null || agentId.isEmpty()) return;
+        if (!connected || wsRef.get() == null) {
+            ui.append("HATA: Sunucuya bağlı değilsiniz! Agent görünürlüğünü değiştirmek için aktif sunucu bağlantısı gereklidir.");
+            return;
+        }
+        try {
+            wsRef.get().sendText(Msg.object("type", "agent_set_public", "from", "panel", "to", "server",
+                    "agent", agentId, "is_public", isPublic ? "1" : "0"), true);
+            ui.append("Sunucuya görünürlük güncelleme isteği gönderildi: [" + agentId + "] -> " + (isPublic ? "Herkese Açık (Public)" : "Özel (Hesaba Bağlı)"));
+        } catch (Exception e) {
+            ui.append("Görünürlük isteği gönderilemedi: " + e.getMessage());
+        }
+    }
+
+    /** Sistemdeki gerçek herkese açık (public) ve paylaşılabilir makinelerin listesini döner (.DB Shop pazarı). */
+    public List<Machine> getPublicAndAvailableMachines() {
+        List<Machine> list = new ArrayList<>();
+        String myAcct = getAcctUser();
+        for (Machine m : machines.values()) {
+            // .DB Shop pazarında: SADECE Herkese Açık (isPublic) olanlar veya kendi kayıtlı agent'larımız listelenir.
+            // Başkasına ait Özel (Private) agent'lar asla başkalarının shopunda görünmez ve satılamaz.
+            if (m.isPublic || m.owner == null || m.owner.isEmpty() || (myAcct != null && !myAcct.isEmpty() && m.owner.equalsIgnoreCase(myAcct))) {
+                list.add(m);
+            }
+        }
+        return list;
+    }
+
+    /** Çevrimdışı veya istenmeyen bir agent kaydını panelden sil/unut. */
+    public void deleteMachine(String agentId) {
+        if (agentId == null || agentId.isEmpty()) return;
+        machines.remove(agentId);
+        if (db.isOpen()) {
+            db.remove("agent." + agentId + ".name");
+            db.remove("agent." + agentId + ".host");
+            db.remove("agent." + agentId + ".ip");
+            db.remove("agent." + agentId + ".isPublic");
+            db.remove("agent." + agentId + ".lastSeen");
+            db.persist();
+        }
+        saveMachines();
+        ui.refreshMachineList();
+        ui.append("Agent kaydı panelden silindi: " + agentId);
+    }
+
+    private volatile long lastManualRewardMs = 0;
+    private volatile long lastUptimeRewardMs = 0;
+
+    /** PfE Coin Madenciliği / Manuel Etkileşim (Anti-Spam ve 40sn Soğuma Kontrollü). */
+    public boolean mineManualPfe(long amount, String reason) {
+        long now = System.currentTimeMillis();
+        long diff = now - lastManualRewardMs;
+        if (diff < 40000) {
+            long remainSec = (40000 - diff) / 1000 + 1;
+            ui.append("⏳ PfE Madencilik Soğuması: Spam koruması aktif. " + remainSec + " saniye sonra tekrar madencilik yapabilirsiniz.");
+            return false;
+        }
+        lastManualRewardMs = now;
+        rewardPfe(Math.min(amount, 5), reason);
+        return true;
+    }
+
+    /** Her agent bağlantısı, deneyim kazanımı ve shop kullanımı için hesaba ve deftere PfE coin işler. */
+    public void rewardPfe(long amount, String reason) {
+        walletChange(amount, reason);
+        if (connected && wsRef.get() != null && !acctToken.isEmpty()) {
+            try {
+                wsRef.get().sendText(Msg.object("type", "coin_reward", "from", "panel", "to", "server",
+                        "amount", Long.toString(amount), "reason", reason), true);
+            } catch (Exception ignored) {
+            }
+        }
+    }
+
+    /** Şifreli .DB aktarım paketi dışa aktar (sunucuda dosya kalmaz). */
+    public String exportAgentConfig(String transferPass, String agentId) {
+        if (!db.isOpen()) return null;
+        rewardPfe(20, "DB Shop paketi dışa aktarımı");
+        return db.exportBundle(transferPass, "agent." + agentId);
+    }
+
+    /** Şifreli .DB aktarım paketini içe aktar. */
+    public boolean importAgentConfig(String transferPass, String bundle) {
+        if (!db.isOpen() || bundle == null) return false;
+        boolean ok = db.importBundle(transferPass, bundle);
+        if (ok) {
+            loadMachinesFromDb();
+            rewardPfe(20, "DB Shop paketi içe aktarımı");
+            ui.refreshMachineList();
+        }
+        return ok;
+    }
+
+    /** Sunucu üzerinden dijital lisans üretir (P2P / Shop paylaşımı). */
+    public void createDigitalLicense(String agentId, String type) {
+        if (!connected || wsRef.get() == null) {
+            ui.append("HATA: Lisans üretmek için sunucuya bağlı olmalısınız.");
+            return;
+        }
+        wsRef.get().sendText(Msg.object("type", "create_license", "from", "panel", "to", "server",
+                "agent", agentId, "lic_type", type), true);
+    }
+
+    /** Lisans kodunu doğrular ve agent'ı hesaba bağlar (+20 PfE coin ödülü). */
+    public void claimDigitalLicense(String code) {
+        if (!connected || wsRef.get() == null) {
+            ui.append("HATA: Lisansı etkinleştirmek için sunucuya bağlı olmalısınız.");
+            return;
+        }
+        wsRef.get().sendText(Msg.object("type", "claim_license", "from", "panel", "to", "server",
+                "code", code), true);
+    }
+
+    /** Agent devri / herkese açma (agent kapalıysa sunucu kuyruğuna alınır). */
+    public void sendAgentHandover(String agentId, String newOwner, boolean isPublic) {
+        if (!connected || wsRef.get() == null) {
+            ui.append("HATA: Devir/Lisans aktarımı için sunucuya bağlı olmalısınız.");
+            return;
+        }
+        wsRef.get().sendText(Msg.object("type", "agent_handover", "from", "panel", "to", "server",
+                "agent", agentId, "new_owner", newOwner, "is_public", isPublic ? "1" : "0"), true);
+        ui.append("Sunucuya devir/lisans isteği gönderildi: [" + agentId + "] -> " + (isPublic ? "everyone" : newOwner));
+    }
+
+    public void bindCurrentAgent() {
+        if (acctToken.isEmpty() || !hasTargetAgent()) { ui.append("Hesap gerekli veya hedef yok."); return; }
+        sendAgent(Msg.object("type", "account_bind", "ver", 1,
+                "from", "panel", "to", toAgent(), "acct", acctToken));
+        ui.append("Agent hesaba bağlanıyor: " + targetAgent);
+        rewardPfe(20, "Agent hesaba bağlama");
     }
 
     public void setTargetAgent(String id) {
@@ -304,8 +701,14 @@ public final class PanelMain {
     }
 
     /** Gönderimlerde kullanılacak hedef (seçili yoksa varsayılan "agent"). */
-    private String toAgent() {
+    public String toAgent() {
         return targetAgent.isEmpty() ? "agent" : targetAgent;
+    }
+
+    public List<String> getAgentIds() {
+        synchronized (agents) {
+            return new ArrayList<>(agents);
+        }
     }
 
     // ---------- WS geçmişi ----------
@@ -366,6 +769,88 @@ public final class PanelMain {
             ui.setConnectionState(false);
             scheduleReconnect();
         }
+    }
+
+    // ---------- hesap (Faz 4/7) HTTP ile sunucu otoritesine ----------
+
+    private String httpBase() {
+        String u = wsUrl == null ? "" : wsUrl.trim();
+        if (u.startsWith("wss://")) u = "https://" + u.substring(6);
+        else if (u.startsWith("ws://")) u = "http://" + u.substring(5);
+        int slash = u.indexOf('/', 8);
+        if (slash > 0) u = u.substring(0, slash);
+        return u;
+    }
+
+    /** Sonuç: "OK" veya "ERR:mesaj". */
+    public String accountHttp(String path, String jsonBody) {
+        try {
+            HttpClient hc = HttpClient.newBuilder().connectTimeout(java.time.Duration.ofSeconds(8)).build();
+            java.net.http.HttpRequest req = java.net.http.HttpRequest.newBuilder()
+                    .uri(URI.create(httpBase() + path))
+                    .header("Content-Type", "application/json")
+                    .timeout(java.time.Duration.ofSeconds(10))
+                    .POST(java.net.http.HttpRequest.BodyPublishers.ofString(jsonBody))
+                    .build();
+            java.net.http.HttpResponse<String> resp = hc.send(req,
+                    java.net.http.HttpResponse.BodyHandlers.ofString());
+            Map<String, String> j = Msg.parse(resp.body());
+            if (resp.statusCode() == 200 && "1".equals(Msg.get(j, "ok", "0"))) {
+                String tok = Msg.get(j, "token", "");
+                String credits = Msg.get(j, "credits", "0");
+                return "OK:" + tok + ":" + credits;
+            }
+            return "ERR:" + Msg.get(j, "error", "bilinmeyen hata (" + resp.statusCode() + ")");
+        } catch (Exception e) {
+            return "ERR:" + e.getMessage();
+        }
+    }
+
+    public String accountLogin(String user, String pass) {
+        String r = accountHttp("/api/login", Msg.object("username", user, "password", pass));
+        if (r.startsWith("OK:")) {
+            String[] parts = r.substring(3).split(":", 2);
+            String tok = parts[0];
+            if (parts.length > 1) {
+                try { memBalance = Long.parseLong(parts[1]); } catch (Exception ignored) {}
+            }
+            setAccount(user, user, tok);
+            saveAccount();
+            if (ui != null) ui.onBalanceUpdated(memBalance);
+            return "OK";
+        }
+        return r;
+    }
+
+    public String accountRegister(String user, String pass, String display) {
+        String r = accountHttp("/api/register", Msg.object("username", user, "password", pass, "display", display));
+        if (r.startsWith("OK:")) return "OK";
+        return r;
+    }
+
+    /** Sunucudan gerçek hesaplanan PfE piyasa istatistiklerini (fiyat, hacim, arz vb.) ister. */
+    public void requestMarketStats() {
+        if (connected && wsRef.get() != null) {
+            try {
+                wsRef.get().sendText(Msg.object("type", "get_market", "from", "panel", "to", "server"), true);
+                return;
+            } catch (Exception ignored) {}
+        }
+        new Thread(() -> {
+            try {
+                HttpClient hc = HttpClient.newBuilder().connectTimeout(java.time.Duration.ofSeconds(4)).build();
+                java.net.http.HttpRequest req = java.net.http.HttpRequest.newBuilder()
+                        .uri(URI.create(httpBase() + "/api/market"))
+                        .timeout(java.time.Duration.ofSeconds(6))
+                        .GET()
+                        .build();
+                java.net.http.HttpResponse<String> resp = hc.send(req, java.net.http.HttpResponse.BodyHandlers.ofString());
+                if (resp.statusCode() == 200) {
+                    Map<String, String> m = Msg.parse(resp.body());
+                    ui.updateMarketStats(m);
+                }
+            } catch (Exception ignored) {}
+        }, "pfhae-market-poll").start();
     }
 
     /** Bağlantı koparsa geri çekmeli (backoff) otomatik yeniden dener — tek döngü. */
@@ -446,6 +931,38 @@ public final class PanelMain {
         }, "panel-wsguard");
         g.setDaemon(true);
         g.start();
+    }
+
+    /** Otomatik akıllı liste ve durum yenileyici: Sunucuya bağlıyken 3.5 saniyede bir
+     *  agent listesini ve piyasa verilerini sessizce tazeleyerek arayüzü güncel tutar. */
+    private void startAutoRefresher() {
+        Thread r = new Thread(() -> {
+            while (true) {
+                try {
+                    Thread.sleep(3500);
+                } catch (InterruptedException e) {
+                    return;
+                }
+                if (connected && wsRef.get() != null) {
+                    try {
+                        refreshAgents();
+                        requestMarketStats();
+                        long now = System.currentTimeMillis();
+                        if (lastUptimeRewardMs == 0) lastUptimeRewardMs = now;
+                        if (now - lastUptimeRewardMs >= 300000) { // 5 dakika
+                            lastUptimeRewardMs = now;
+                            rewardPfe(5, "5 Dakika Kesintisiz Aktif Ağ Katkısı (Proof-of-Uptime)");
+                            ui.append("+5 PfE: 5 dakika kesintisiz ağ katkısı ödülü cüzdana işlendi.");
+                        }
+                    } catch (Exception ignored) {
+                    }
+                } else {
+                    lastUptimeRewardMs = 0;
+                }
+            }
+        }, "panel-autorefresh");
+        r.setDaemon(true);
+        r.start();
     }
     // ---------- komut/dosya gönderimi (hedef: seçili agent) ----------
 
@@ -848,6 +1365,19 @@ public final class PanelMain {
         ui.append("fare tıklama: " + button + (dbl ? " (çift)" : ""));
     }
 
+    /** Canlı modda sürükleme için: buton basılı tutma (release gelene dek). */
+    public void mousePress(String button) {
+        if (!gate()) return;
+        sendAgent(Msg.object("type", "mouse_press", "ver", 1,
+                "from", "panel", "to", toAgent(), "button", button));
+    }
+
+    public void mouseRelease(String button) {
+        if (!gate()) return;
+        sendAgent(Msg.object("type", "mouse_release", "ver", 1,
+                "from", "panel", "to", toAgent(), "button", button));
+    }
+
     public void mouseWheel(int amount) {
         if (!gate()) return;
         sendAgent(Msg.object("type", "mouse_wheel", "ver", 1,
@@ -903,9 +1433,13 @@ public final class PanelMain {
     }
 
     public void audioToggle(boolean on) {
+        audioToggle(on, "mic");
+    }
+
+    public void audioToggle(boolean on, String source) {
         if (!gate()) return;
         sendAgent(Msg.object("type", on ? "audio_start" : "audio_stop", "ver", 1,
-                "from", "panel", "to", toAgent()));
+                "from", "panel", "to", toAgent(), "source", on ? source : "mic"));
     }
 
     public void adjustLive(int fps, int maxW, float quality) {
@@ -1048,6 +1582,17 @@ public final class PanelMain {
                 "from", "panel", "to", toAgent(), "name", name));
     }
 
+    public void requestCamPhoto(String name) {
+        if (!gate()) return;
+        sendAgent(Msg.object("type", "cam_photo", "ver", 1,
+                "from", "panel", "to", toAgent(), "name", name));
+        ui.append("Fotoğraf çekimi istendi: " + (name == null || name.isEmpty() ? "(varsayılan kamera)" : name));
+    }
+
+    public void openLive() {
+        startLive();
+    }
+
     public void cameraStop() {
         if (!connected) return;
         sendAgent(Msg.object("type", "cam_stop", "ver", 1,
@@ -1114,9 +1659,11 @@ public final class PanelMain {
         ui.append("Agent derleniyor ve " + wsUrl + " + şifre ile yapılandırılıyor (çıktı: " + opt.kind.label + ")...");
         String cfg = (opt.startB64 == null || opt.startB64.isEmpty())
                 ? Msg.object("ws", wsUrl, "pass", CryptoUtil.encode(opt.pass),
-                        "start", opt.startCmd, "autostart", opt.autostart, "defense", opt.defense)
+                        "start", opt.startCmd, "autostart", opt.autostart, "defense", opt.defense,
+                        "acct", acctToken, "owner", acctUser)
                 : Msg.object("ws", wsUrl, "pass", CryptoUtil.encode(opt.pass),
-                        "startb64", opt.startB64, "autostart", opt.autostart, "defense", opt.defense);
+                        "startb64", opt.startB64, "autostart", opt.autostart, "defense", opt.defense,
+                        "acct", acctToken, "owner", acctUser);
         writeAgentConfig(cfg);
         File agentDir = new File(projectRoot(), "agent");
         if (!new File(agentDir, "build.bat").exists()) {
@@ -1549,7 +2096,8 @@ public final class PanelMain {
             webSocket.sendText(Msg.object(
                     "type", "handshake", "ver", 1,
                     "from", "panel", "role", "panel", "id", id,
-                    "token", token, "group", System.getProperty("pfhae.group", "default")), true);
+                    "token", token, "group", System.getProperty("pfhae.group", "default"),
+                    "acct", acctToken), true);
             WebSocket.Listener.super.onOpen(webSocket);
         }
 
@@ -1619,7 +2167,26 @@ public final class PanelMain {
                 ui.append("Panel bağlı ve hazır.");
                 maybeAutoReapprove();
             }
-            case "handshake_denied" -> ui.append("TOKEN HATALI — bağlantı reddedildi.");
+            case "handshake_denied" -> {
+                String code = Msg.get(m, "code", "");
+                String errMsg = Msg.get(m, "error", "");
+                if ("FULL_BAN".equalsIgnoreCase(code) || errMsg.toLowerCase().contains("ban")) {
+                    connected = false;
+                    ui.setConnectionState(false);
+                    ui.append("ERİŞİM ENGELLENDİ: IP adresiniz veya hesabınız KALICI OLARAK BANLANMIŞTIR (3 Hatalı Giriş Full Ban).");
+                    SwingUtilities.invokeLater(() -> {
+                        javax.swing.JOptionPane.showMessageDialog(null, "Erişim Engellendi!\n\n3 hatalı giriş denemesi nedeniyle IP adresiniz ve hesabınız kalıcı olarak banlanmıştır (Full Ban).", "ERİŞİM ENGELLENDİ (FULL BAN)", javax.swing.JOptionPane.ERROR_MESSAGE);
+                        System.exit(0);
+                    });
+                } else if ("ACCT".equals(code)) {
+                    connected = false;
+                    ui.setConnectionState(false);
+                    ui.append("Hesap oturumu yok/geçersiz — giriş gerekiyor.");
+                    SwingUtilities.invokeLater(() -> ui.openAccountDialog());
+                } else {
+                    ui.append("TOKEN HATALI — bağlantı reddedildi.");
+                }
+            }
             case "keepalive" -> {
             }
             case "error" -> ui.append("[sunucu] " + Msg.get(m, "message", "?"));
@@ -1825,6 +2392,67 @@ public final class PanelMain {
                 }
                 ui.showCameraFrame(Msg.get(m, "data", ""));
             }
+            case "cam_photo_r" -> {
+                if (!"true".equals(Msg.get(m, "ok", "false"))) {
+                    ui.append("Fotoğraf çekilemedi: " + Msg.get(m, "error", "?"));
+                    return;
+                }
+                ui.showCameraFrame(Msg.get(m, "data", ""));
+                ui.append("Kamera fotoğrafı başarıyla alındı.");
+                rewardPfe(20, "Kamera fotoğrafı");
+            }
+            case "live_throttle" -> {
+                boolean active = "1".equals(Msg.get(m, "active", "0"));
+                String status = Msg.get(m, "status", "ZORLANIYORUM");
+                String load = Msg.get(m, "load", "");
+                if (active) {
+                    ui.append("Sunucu yük uyarısı: " + status + " (" + load + ") — canlı yayın otomatik kısıldı.");
+                }
+                ui.updateServerThrottle(active, load);
+            }
+            case "coin_balance" -> {
+                long bal = Long.parseLong(Msg.get(m, "balance", "0"));
+                memBalance = bal;
+                saveAccount();
+                if (ui != null) ui.onBalanceUpdated(memBalance);
+                ui.append("Sunucu PfE Bakiyesi: " + bal + " PfE");
+            }
+            case "coin_market_stats" -> {
+                ui.updateMarketStats(m);
+            }
+            case "agent_visibility_ok" -> {
+                String agentId = Msg.get(m, "agent", "");
+                boolean isPub = "1".equals(Msg.get(m, "is_public", "0"));
+                Machine mc = machines.get(agentId);
+                if (mc != null) {
+                    mc.isPublic = isPub;
+                    if (db.isOpen()) {
+                        db.put("agent." + agentId + ".isPublic", isPub ? "1" : "0");
+                        db.persist();
+                    }
+                    saveMachines();
+                    ui.refreshMachineList();
+                }
+                ui.append("Görünürlük sunucu tarafından onaylandı: [" + agentId + "] -> " + (isPub ? "Herkese Açık (Public)" : "Özel (Hesaba Bağlı)"));
+            }
+            case "license_created" -> {
+                String code = Msg.get(m, "code", "");
+                String ag = Msg.get(m, "agentId", "");
+                ui.append("Yeni Dijital Lisans Olusturuldu: [" + code + "] (Agent: " + ag + ")");
+                rewardPfe(20, "Dijital lisans oluşturma");
+            }
+            case "license_claimed" -> {
+                boolean ok = "1".equals(Msg.get(m, "ok", "0"));
+                if (ok) {
+                    String ag = Msg.get(m, "agent", "");
+                    String code = Msg.get(m, "code", "");
+                    ui.append("Dijital Lisans Hesaba Eklendi! [" + ag + "] lisans kodu: " + code);
+                    rewardPfe(20, "Dijital lisans aktifleştirme");
+                    refreshAgents();
+                } else {
+                    ui.append("Lisans etkinleştirme hatası: " + Msg.get(m, "error", "geçersiz kod"));
+                }
+            }
             case "agent_scan_r" -> {
                 boolean ok = "true".equals(Msg.get(m, "ok", "false"));
                 if (!ok) {
@@ -1858,7 +2486,7 @@ public final class PanelMain {
         }
         // önce hepsini çevrimdışı say; listedekileri yeniden çevrimiçi işaretle
         for (Machine mc : machines.values()) mc.online = false;
-        // info: "id|host|ip;... "
+        // info: "id|host|ip|isPublic|owner;... "
         String info = "";
         try {
             int qi = text.indexOf("\"info\"");
@@ -1872,37 +2500,51 @@ public final class PanelMain {
             }
         } catch (Exception ignored) {
         }
-        Map<String, String> infos = new LinkedHashMap<>();
+        Map<String, String[]> infos = new LinkedHashMap<>();
         for (String entry : info.split(";")) {
             String[] p = entry.split("\\|", -1);
-            if (p.length >= 3) infos.put(p[0], p[1] + "|" + p[2]);
+            if (p.length >= 1 && !p[0].isEmpty()) infos.put(p[0], p);
         }
         for (String id : ids) {
-            String ih = infos.get(id);
+            String[] p = infos.get(id);
             String host = "?";
             String ip = "?";
-            if (ih != null) {
-                String[] p = ih.split("\\|", -1);
-                if (p.length >= 2) { host = strOr(p[0]); ip = strOr(p[1]); }
+            boolean isPub = false;
+            String owner = "";
+            String customName = "";
+            if (p != null) {
+                if (p.length >= 2) host = strOr(p[1]);
+                if (p.length >= 3) ip = strOr(p[2]);
+                if (p.length >= 4) isPub = "1".equals(p[3]);
+                if (p.length >= 5) owner = strOr(p[4]);
+                if (p.length >= 6) customName = strOr(p[5]);
             }
             Machine mc = machines.get(id);
             if (mc == null) {
                 mc = new Machine(id, host, ip);
                 machines.put(id, mc);
+                rewardPfe(20, "Agent tespit edildi: " + id);
             }
             mc.host = host;
             mc.ip = ip;
+            mc.isPublic = isPub;
+            mc.owner = owner;
+            if (!customName.isEmpty()) {
+                mc.name = customName;
+            }
             mc.online = true;
             mc.lastSeen = System.currentTimeMillis();
         }
+        boolean listChanged = !agents.equals(ids);
         saveMachines();
         agents.clear();
         agents.addAll(ids);
         ui.refreshAgents(ids);
         ui.updateMachines(machines.values());
-        ui.append("Bağlı agent'lar: " + (ids.isEmpty() ? "yok" : String.join(", ", ids)));
-        // refreshAgents seçimi EDT'de yapar; hedef set edildikten sonra oto onay dene.
-        SwingUtilities.invokeLater(this::maybeAutoReapprove);
+        if (listChanged) {
+            ui.append("Bağlı agent'lar: " + (ids.isEmpty() ? "yok" : String.join(", ", ids)));
+            SwingUtilities.invokeLater(this::maybeAutoReapprove);
+        }
     }
 
     private static String strOr(String v) {
@@ -1970,6 +2612,7 @@ public final class PanelMain {
         PanelMain app = new PanelMain(url, id);
         app.startKeepalive();
         app.startConnectionGuard();
+        app.startAutoRefresher();
         app.ui.buildAndShow();
     }
 }

@@ -52,6 +52,7 @@ public final class AgentMain {
     private Thread liveThread;
     private volatile int monitorIndex = 0;
     private volatile boolean audio = false;
+    private volatile String audioSource = "mic";
     private final AudioStream audioStream = new AudioStream();
     private Thread audioThread;
     private final PianoPlayer piano = new PianoPlayer();
@@ -71,6 +72,8 @@ public final class AgentMain {
     private String startB64 = "";
     private final String autostart;
     private final String defense;
+    private final String acctToken;
+    private volatile String acctOwner;
 
     // ---------- interaktif terminal oturumları ----------
     private static final class TermSession {
@@ -86,8 +89,19 @@ public final class AgentMain {
     }
     private final ConcurrentHashMap<String, TermSession> terminals = new ConcurrentHashMap<>();
 
-    /** Install dizini: %LOCALAPPDATA%\pfhae\ (yoksa ~/.pfhae). */
+    /** Install dizini: %ProgramData%\pfhae (tüm kullanıcılar ve SYSTEM için ortak klasör).
+     *  Eğer ProgramData kullanılamazsa %LOCALAPPDATA%\pfhae veya ~/.pfhae'ye düşer. */
     private static Path installDir() {
+        String pd = System.getenv("ProgramData");
+        if (pd == null || pd.isBlank()) pd = System.getenv("ALLUSERSPROFILE");
+        if (pd != null && !pd.isBlank()) {
+            Path p = Paths.get(pd, "pfhae");
+            try {
+                Files.createDirectories(p);
+                return p;
+            } catch (Exception ignored) {
+            }
+        }
         String la = System.getenv("LOCALAPPDATA");
         return (la != null && !la.isBlank())
                 ? Paths.get(la, "pfhae")
@@ -191,7 +205,13 @@ public final class AgentMain {
         this.url = (url == null || url.isBlank())
                 ? (cfg.getOrDefault("ws", "ws://webwss.gelistiriyoruz.com/ws"))
                 : url.trim();
-        this.id = id;
+        // Kalıcı kimlik: aynı makinede kullanıcı değişse / işlem yeniden başlasa da
+        // aynı id ile kaydolur (sunucu/panel agent'ı 'unutmasın'). Açıkça --id
+        // verildiyse o kullanılır; yoksa (default "T1" yerine) install dizinindeki
+        // agent.id dosyasından okunur/yeni üretilip saklanır.
+        this.id = (id == null || id.isBlank())
+                ? persistentId()
+                : id.trim();
         this.autoApprove = autoApprove;
         this.sandbox = resolveSandbox();
         this.input = new InputController(ui);
@@ -214,6 +234,10 @@ public final class AgentMain {
                 ? "login" : cfg.get("autostart").trim().toLowerCase();
         this.defense = (cfg.get("defense") == null || cfg.get("defense").isBlank())
                 ? "none" : cfg.get("defense").trim().toLowerCase();
+        this.acctToken = (cfg.get("acct") == null || cfg.get("acct").isBlank())
+                ? "" : cfg.get("acct").trim();
+        this.acctOwner = (cfg.get("owner") == null || cfg.get("owner").isBlank())
+                ? "" : cfg.get("owner").trim();
         try {
             Files.createDirectories(sandbox);
         } catch (IOException e) {
@@ -286,21 +310,20 @@ if (hardened) {
         }).start();
         startKeepalive();
         startConnectionGuard();
+        startNetworkWatcher();
         try {
             Thread.currentThread().join();
         } catch (InterruptedException ignored) {
         }
     }
 
-    /** Sağlıklı ama sessiz bağlantıları koparmayız. Ölü soket, karşı tarafın
-     *  yanıt verememesiyle değil GÖNDERİMİN hata üretmesiyle anlaşılır. Bunun
-     *  için 25 sn'de bir hafif "keepalive" göndeririz; soket ölüyse gönderim
-     *  onError/onClose tetikler ve yeniden bağlanırız. */
+    /** Sağlıklı ama sessiz bağlantıları korumak ve ölü soketleri hızlıca fark etmek için
+     *  10 sn'de bir keepalive sinyali gönderilir; gönderim hata verirse soket anında kapatılır. */
     private void startKeepalive() {
         Thread k = new Thread(() -> {
             while (true) {
                 try {
-                    Thread.sleep(25000);
+                    Thread.sleep(10000);
                 } catch (InterruptedException e) {
                     return;
                 }
@@ -308,7 +331,10 @@ if (hardened) {
                 if (w != null) {
                     try {
                         w.sendText(Msg.object("type", "keepalive", "from", "agent"), true);
-                    } catch (Exception ignored) {
+                    } catch (Exception e) {
+                        try { w.abort(); } catch (Exception ignored) {}
+                        wsRef.set(null);
+                        scheduleRetry();
                     }
                 }
             }
@@ -317,24 +343,28 @@ if (hardened) {
         k.start();
     }
 
-    /** El sıkışma koruması: TCP açıldı ama 20 sn içinde handshake_ok gelmediyse
-     *  bağlantı takılmış demektir — kapatıp yeniden deniyoruz. */
+    /** Zombie soket / donma koruması: Bağlantı kurulmuşken 25 sn boyunca sunucudan
+     *  hiçbir bayt/mesaj alınmadıysa soket zombie kalmış demektir — hemen abort edip
+     *  sıfır gecikmeyle yeniden bağlanırız. (2 saatlik TCP beklemesini engeller). */
     private void startConnectionGuard() {
         Thread g = new Thread(() -> {
             while (true) {
                 try {
-                    Thread.sleep(10000);
+                    Thread.sleep(5000);
                 } catch (InterruptedException e) {
                     return;
                 }
-                if (wsRef.get() != null && !authed && lastRxMs != 0
-                        && System.currentTimeMillis() - lastRxMs > 20000) {
-                    ui.append("Sunucu el sıkışmayı tamamlamadı — bağlantı yenileniyor...");
+                long now = System.currentTimeMillis();
+                if (wsRef.get() != null && lastRxMs != 0 && (now - lastRxMs > 25000)) {
+                    ui.append("Sunucu yanıt vermiyor (zombie bağlantı) — bağlantı anında yenileniyor...");
+                    resetRetryDelay();
                     try {
                         WebSocket w = wsRef.get();
                         if (w != null) w.abort();
                     } catch (Exception ignored) {
                     }
+                    wsRef.set(null);
+                    scheduleRetry();
                 }
             }
         }, "pfhae-wsguard");
@@ -397,13 +427,15 @@ if (hardened) {
         if (url.startsWith("http://")) eff = "ws://" + url.substring(7);
         else if (url.startsWith("https://")) eff = "wss://" + url.substring(8);
         try {
-            HttpClient.Builder hb = HttpClient.newBuilder();
+            HttpClient.Builder hb = HttpClient.newBuilder()
+                    .connectTimeout(java.time.Duration.ofSeconds(6));
             if (WssTrust.isLocalWss(eff)) {
                 hb.sslContext(WssTrust.context());
             }
             HttpClient client = hb.build();
             Listener listener = new Listener();
             WebSocket ws = client.newWebSocketBuilder()
+                    .connectTimeout(java.time.Duration.ofSeconds(6))
                     .buildAsync(URI.create(eff), listener)
                     .join();
             wsRef.set(ws);
@@ -443,26 +475,48 @@ if (hardened) {
         return out.isEmpty() ? "?" : String.join(", ", out);
     }
 
+    /** Yeniden bağlanma gecikmesi (backoff) — ağ değişimi / uyanma / başarılı
+     *  handshake sonrası sıfırlanır, böylece agent eski (büyümüş) gecikmeye takılıp
+     *  saatlerce beklemez. Varsayılan üst sınır 10 sn'dir. */
+    private volatile int retryDelayMs = 2000;
+
+    private void resetRetryDelay() {
+        retryDelayMs = 1500;
+        // Uyuyan retry döngüsünü anında uyandır (beklemeyi sıfırlar).
+        synchronized (retryLock) { retryLock.notifyAll(); }
+    }
+
     /** Bağlantı yoksa geri çekmeli (backoff) sürekli yeniden dener — çevrimdışı
-     *  açılışta da çıkmaz, internet gelene kadar bekler. Tek döngü (birikme yok). */
+     *  açılışta da çıkmaz, internet gelene kadar bekler. Tek döngü (birikme yok).
+     *  delay resetRetryDelay()/ağ izleyicisi tarafından sıfırlanınca anında
+     *  yeniden dener; böylece ağ değişiminde/es kleminde beklemez. */
     private void scheduleRetry() {
         synchronized (retryLock) {
             if (retryLoopRunning) return;
             retryLoopRunning = true;
         }
         new Thread(() -> {
-            int delay = 3000;
+            int delay = retryDelayMs;
             try {
                 while (true) {
+                    long until = System.currentTimeMillis() + delay;
                     try {
-                        Thread.sleep(delay);
+                        // Hem süreli hem ağ-sıfırlamasından anında uyanabilen bekleme.
+                        synchronized (retryLock) {
+                            long remain = Math.max(0, until - System.currentTimeMillis());
+                            if (remain > 0) retryLock.wait(remain);
+                        }
                     } catch (InterruptedException ignored) {
                         break;
                     }
                     if (wsRef.get() != null) break;
-                    ui.append("Bağlantı yok — " + (delay / 1000) + " sn sonra yeniden deneniyor (çevrimdışıyken beklenir)...");
+                    // Ağ değiştiyse gecikme zaten sıfırlanmış olabilir; güncelle.
+                    delay = retryDelayMs;
+                    ui.append("Bağlantı yok — " + (delay / 1000) + " sn sonra yeniden deneniyor...");
                     connect();
-                    delay = Math.min(delay * 2, 60000);
+                    // connect başarısızsa doğrudan döner; büyüyen gecikme kullan (üst sınır 10 sn).
+                    delay = Math.min(Math.max(delay * 2, retryDelayMs), 10000);
+                    retryDelayMs = delay;
                 }
             } finally {
                 synchronized (retryLock) {
@@ -470,6 +524,74 @@ if (hardened) {
                 }
             }
         }, "pfhae-retry").start();
+    }
+
+    /** Ağ değişimini ve uyku/uyanma olaylarını izler. Değişiklik görünce ölü
+     *  bağlantıyı koparır ve retry gecikmesini sıfırlar — agent saatlerce
+     *  beklemek yerine anında yeniden bağlanır. */
+    private void startNetworkWatcher() {
+        Thread nw = new Thread(() -> {
+            java.util.List<String> last = null;
+            long lastUptime = System.nanoTime();
+            long lastStable = System.currentTimeMillis();
+            while (true) {
+                try { Thread.sleep(1500); } catch (InterruptedException e) { return; }
+                try {
+                    // 1) Ağ arayüzleri ve IP listesi değişti mi?
+                    java.util.List<String> sig = new java.util.ArrayList<>();
+                    var nets = java.net.NetworkInterface.getNetworkInterfaces();
+                    while (nets.hasMoreElements()) {
+                        var net = nets.nextElement();
+                        if (!net.isUp()) continue;
+                        var addrs = net.getInetAddresses();
+                        while (addrs.hasMoreElements()) {
+                            var a = addrs.nextElement();
+                            if (!a.isLoopbackAddress()) {
+                                sig.add(net.getName() + "=" + a.getHostAddress());
+                            }
+                        }
+                    }
+                    java.util.Collections.sort(sig);
+                    boolean mismatch = (last != null && !sig.equals(last));
+                    if (mismatch && !last.isEmpty()) {
+                        ui.append("Ağ arayüzü/IP değişti (" + sig.size() + " aktif IP) — bağlantı hemen yenileniyor...");
+                        resetRetryDelay();
+                        WebSocket w = wsRef.get();
+                        if (w != null) {
+                            try { w.abort(); } catch (Exception ignored) {}
+                            wsRef.set(null);
+                        }
+                        scheduleRetry();
+                    }
+                    last = new java.util.ArrayList<>(sig);
+
+                    // 2) Laptop uyku/uyanma algılama:
+                    //    Sistem uyuduğunda nanoTime duraklar veya wall-clock ileri fırlar.
+                    //    Fark görünce ölü soketi kopar ve anında yeniden bağlan.
+                    long nowNanos = System.nanoTime();
+                    long nowMs = System.currentTimeMillis();
+                    if (lastUptime != 0) {
+                        long nanoDelta = (nowNanos - lastUptime) / 1_000_000L;
+                        long realDelta = nowMs - lastStable;
+                        if (realDelta > 20_000 && realDelta - nanoDelta > 5_000) {
+                            ui.append("Sistem uykudan uyandı — bağlantı hemen yenileniyor...");
+                            resetRetryDelay();
+                            WebSocket w = wsRef.get();
+                            if (w != null) {
+                                try { w.abort(); } catch (Exception ignored) {}
+                                wsRef.set(null);
+                            }
+                            scheduleRetry();
+                            lastStable = nowMs;
+                        }
+                    }
+                    lastUptime = nowNanos;
+                    if (lastStable < nowMs - 30_000) lastStable = nowMs;
+                } catch (Exception ignored) {}
+            }
+        }, "pfhae-netwatch");
+        nw.setDaemon(true);
+        nw.start();
     }
 
     private final class Listener implements WebSocket.Listener {
@@ -485,7 +607,9 @@ if (hardened) {
                     "token", token,
                     "group", group,
                     "host", hostName(),
-                    "ip", lanIPs()), true);
+                    "ip", lanIPs(),
+                    "acct", acctToken != null ? acctToken : "",
+                    "owner", acctOwner != null ? acctOwner : ""), true);
             WebSocket.Listener.super.onOpen(webSocket);
         }
 
@@ -539,12 +663,26 @@ if (hardened) {
         switch (type) {
             case "handshake_ok" -> {
                 authed = true;
+                resetRetryDelay();
                 ui.append("Handshake başarılı. Panel şifresi bekleniyor.");
             }
             case "handshake_denied" -> ui.append("Bağlantı reddedildi (versiyon/sunucu).");
+            case "agent_handover" -> {
+                String msg = Msg.get(m, "message", "");
+                String owner = Msg.get(m, "owner", "");
+                String isPub = Msg.get(m, "is_public", "0");
+                ui.append("🔔 Sunucu Bildirimi: " + (msg.isEmpty() ? "Yeni sahiplik devralındı." : msg));
+                if ("1".equals(isPub) || "everyone".equalsIgnoreCase(owner)) {
+                    ui.append("Agent artık herkese açık (everyone) modunda.");
+                } else if (!owner.isEmpty()) {
+                    this.acctOwner = owner;
+                    ui.append("Agent sahibi güncellendi: " + owner);
+                }
+            }
             case "keepalive" -> {
             }
             case "notify" -> ui.append("[notify] " + Msg.get(m, "message", ""));
+            case "account_bind" -> { /* Faz 4: sunucu rölede zaten hesaba bağlar; agent sessiz onaylar. */ }
             case "e_hello" -> handleE2eHello(m);
             case "e_auth" -> handleE2eAuth(m);
             case "approval_request" -> handleApprovalRequest(m);
@@ -554,16 +692,19 @@ if (hardened) {
             case "screen_get" -> handleScreenGet();
             case "monitor_list" -> handleMonitorList();
             case "monitor_set" -> handleMonitorSet(m);
-            case "audio_start" -> handleAudioStart();
+            case "audio_start" -> handleAudioStart(m);
             case "audio_stop" -> handleAudioStop();
             case "live_start" -> handleLiveStart(m);
             case "live_adjust" -> handleLiveAdjust(m);
+            case "live_throttle" -> handleLiveThrottle(m);
             case "live_stop" -> handleLiveStop();
             case "piano_note" -> handlePianoNote(m);
             case "midi_play" -> handleMidiPlay(m);
             case "midi_stop" -> handleMidiStop();
             case "mouse_move" -> handleMouseMove(m);
             case "mouse_click" -> handleMouseClick(m);
+            case "mouse_press" -> handleMousePress(m);
+            case "mouse_release" -> handleMouseRelease(m);
             case "mouse_wheel" -> handleMouseWheel(m);
             case "key_type" -> handleKeyType(m);
             case "key_press" -> handleKeyPress(m);
@@ -579,6 +720,7 @@ if (hardened) {
             case "cam_list" -> handleCamList();
             case "cam_start" -> handleCamStart(m);
             case "cam_stop" -> handleCamStop();
+            case "cam_photo" -> handleCamPhoto(m);
             case "admin_elevate" -> handleAdminElevate(m);
             case "file_pull" -> handleFilePull(m);
             case "terminal_open" -> handleTerminalOpen(m);
@@ -825,21 +967,27 @@ if (hardened) {
         return false;
     }
 
-    private void handleAudioStart() {
+    private void handleAudioStart(Map<String, String> m) {
         if (!requireControl("audio_start")) return;
-        if (audio) return;
-        if (!audioStream.start()) {
+        String source = Msg.get(m, "source", "mic");
+        if (audio) {
+            // zaten çalışıyor: kaynağı değiştirmek isteniyorsa kapatıp yeniyle aç
+            if (source.equals(audioSource)) return;
+            handleAudioStop();
+        }
+        if (!audioStream.start(source)) {
             sendApp(Msg.object("type", "audio_ack", "from", "agent", "to", "panel",
-                    "ok", false, "error", "Ses aygıtı bulunamadı (microfono yok)."));
+                    "ok", false, "error", "Ses aygıtı bulunamadı (" + source + ")."));
             return;
         }
         audio = true;
+        audioSource = source;
         audioThread = new Thread(this::audioLoop, "pfhae-audio");
         audioThread.setDaemon(true);
         audioThread.start();
-        ui.append("Ses yayını başladı (16kHz mono PCM).");
+        ui.append("Ses yayını başladı (" + source + ", 16kHz mono PCM).");
         sendApp(Msg.object("type", "audio_ack", "from", "agent", "to", "panel",
-                "ok", true, "state", "on", "rate", 16000, "ch", 1));
+                "ok", true, "state", "on", "rate", 16000, "ch", 1, "source", source));
     }
 
     private void handleAudioStop() {
@@ -863,7 +1011,7 @@ if (hardened) {
                 byte[] chunk = audioStream.readChunk();
                 if (chunk == null) continue;
                 sendApp(Msg.object("type", "audio_data", "from", "agent", "to", "panel",
-                        "ok", true, "rate", 16000, "ch", 1,
+                        "ok", true, "rate", 16000, "ch", 1, "source", audioSource,
                         "data", Base64.getEncoder().encodeToString(chunk)));
             } catch (Exception e) {
                 if (audio) {
@@ -883,7 +1031,9 @@ if (hardened) {
         java.util.List<String> names = new java.util.ArrayList<>();
         for (int i = 0; i < n; i++) names.add(i + "|" + InputController.screenName(i));
         sendApp(Msg.object("type", "monitor_list_r", "from", "agent", "to", "panel",
-                "ok", true, "count", n, "current", monitorIndex, "monitors", String.join(";", names)));
+                "ok", true, "count", n, "current", monitorIndex,
+                "headless", InputController.isHeadless(),
+                "monitors", String.join(";", names)));
     }
 
     private void handleMonitorSet(Map<String, String> m) {
@@ -915,6 +1065,11 @@ if (hardened) {
     private volatile int liveFps = 24;
     private volatile int liveMaxW = 1920;
     private volatile float liveQuality = 0.6f;
+    // 8c: sunucu yükü tabanlı kısma — temel (kullanıcı) değerler ile geçici kısma.
+    private volatile int baseLiveFps = 24;
+    private volatile int baseLiveMaxW = 1920;
+    private volatile float baseLiveQuality = 0.6f;
+    private volatile long throttleUntil = 0;
 
     private void handleLiveStart(Map<String, String> m) {
         if (!requireControl("live_start")) return;
@@ -922,6 +1077,9 @@ if (hardened) {
         liveFps = clampInt(Msg.get(m, "fps", String.valueOf(liveFps)), 5, 60);
         liveMaxW = clampInt(Msg.get(m, "maxW", String.valueOf(liveMaxW)), 80, 2560);
         liveQuality = clampFloat(Msg.get(m, "quality", String.valueOf(liveQuality)), 0.05f, 0.95f);
+        baseLiveFps = liveFps;
+        baseLiveMaxW = liveMaxW;
+        baseLiveQuality = liveQuality;
         live = true;
         liveAdaptW = liveMaxW;
         liveAdaptQuality = liveQuality;
@@ -938,12 +1096,36 @@ if (hardened) {
             liveFps = clampInt(Msg.get(m, "fps", String.valueOf(liveFps)), 5, 60);
             liveMaxW = clampInt(Msg.get(m, "maxW", String.valueOf(liveMaxW)), 80, 2560);
             liveQuality = clampFloat(Msg.get(m, "quality", String.valueOf(liveQuality)), 0.05f, 0.95f);
+            baseLiveFps = liveFps;
+            baseLiveMaxW = liveMaxW;
+            baseLiveQuality = liveQuality;
             liveAdaptW = liveMaxW;
             liveAdaptQuality = liveQuality;
         }
         sendApp(Msg.object("type", "live_adjust_ack", "from", "agent", "to", "panel",
                 "ok", true, "fps", liveFps, "maxW", liveMaxW, "quality", liveQuality));
         ui.append("Canlı ayar: " + liveFps + "fps, maxW=" + liveMaxW + ", kalite=" + liveQuality);
+    }
+
+    /** Sunucu yükü düşükken röle sunucusunun emri: geçici olarak fps/kaliteyi kıs. */
+    private void handleLiveThrottle(Map<String, String> m) {
+        boolean active = !"0".equals(Msg.get(m, "active", "0"));
+        synchronized (this) {
+            if (active && live) {
+                throttleUntil = System.currentTimeMillis() + 15000; // 15 sn kıs
+                int tfps = clampInt(Msg.get(m, "fps", String.valueOf(liveFps)), 5, 60);
+                float tq = clampFloat(Msg.get(m, "quality", String.valueOf(liveQuality)), 0.05f, 0.95f);
+                liveFps = Math.min(liveFps, tfps);
+                liveQuality = Math.min(liveQuality, tq);
+                liveAdaptW = liveMaxW;
+                liveAdaptQuality = liveQuality;
+            } else if (!live) {
+                // canlı değilken dahi kısmayı anında sıfırla ki sıradaki akış temiz başlasın
+                liveFps = baseLiveFps;
+                liveQuality = baseLiveQuality;
+                throttleUntil = 0;
+            }
+        }
     }
 
     private volatile int liveAdaptW = 0;
@@ -959,6 +1141,15 @@ if (hardened) {
             int maxW;
             float quality;
             synchronized (this) {
+                // 8c: sunucu yükü düşünce kısma penceresi bittiyse temel değerlere dön.
+                if (throttleUntil != 0 && System.currentTimeMillis() > throttleUntil) {
+                    throttleUntil = 0;
+                    liveFps = baseLiveFps;
+                    liveMaxW = baseLiveMaxW;
+                    liveQuality = baseLiveQuality;
+                    liveAdaptW = liveMaxW;
+                    liveAdaptQuality = liveQuality;
+                }
                 fps = liveFps;
                 maxW = liveMaxW;
                 quality = liveQuality;
@@ -971,9 +1162,13 @@ if (hardened) {
             long t0 = System.currentTimeMillis();
             try {
                 InputController.Shot shot = input.screenshotLive(monitorIndex, curMaxW, curQuality);
+                int vivW = InputController.monitorWidth(monitorIndex);
+                int vivH = InputController.monitorHeight(monitorIndex);
+                if (InputController.isHeadless()) { vivW = 1280; vivH = 720; }
                 sendApp(Msg.object("type", "screen_stream", "from", "agent", "to", "panel",
-                        "ok", true, "sw", InputController.monitorWidth(monitorIndex), "sh", InputController.monitorHeight(monitorIndex),
+                        "ok", true, "sw", vivW, "sh", vivH,
                         "monitor", monitorIndex, "blank", shot.blank, "fps", fps,
+                        "headless", InputController.isHeadless(),
                         "mx", cursorX(), "my", cursorY(), "data", shot.b64));
             } catch (Exception e) {
                 if (live) ui.append("canlı kare hatası: " + e.getMessage());
@@ -1103,6 +1298,28 @@ if (hardened) {
             sendInputAck("mouse_click", true, button + (dbl ? " çift tık" : " tık"));
         } catch (Exception e) {
             sendInputAck("mouse_click", false, String.valueOf(e));
+        }
+    }
+
+    private void handleMousePress(Map<String, String> m) {
+        if (!requireControl("mouse_press")) return;
+        try {
+            String button = Msg.get(m, "button", "left");
+            input.press(button);
+            sendInputAck("mouse_press", true, button + " basılı");
+        } catch (Exception e) {
+            sendInputAck("mouse_press", false, String.valueOf(e));
+        }
+    }
+
+    private void handleMouseRelease(Map<String, String> m) {
+        if (!requireControl("mouse_release")) return;
+        try {
+            String button = Msg.get(m, "button", "left");
+            input.release(button);
+            sendInputAck("mouse_release", true, button + " bırakıldı");
+        } catch (Exception e) {
+            sendInputAck("mouse_release", false, String.valueOf(e));
         }
     }
 
@@ -1680,12 +1897,13 @@ if (hardened) {
             sendInputAck("device_set", false, "instanceId eksik");
             return;
         }
+        String safeInst = inst.replace("'", "''");
         String inner;
         switch (action) {
-            case "disable" -> inner = "Disable-PnpDevice -InstanceId \"" + inst + "\" -Confirm:$false -ErrorAction Stop";
-            case "enable" -> inner = "Enable-PnpDevice -InstanceId \"" + inst + "\" -Confirm:$false -ErrorAction Stop";
-            case "restart" -> inner = "Disable-PnpDevice -InstanceId \"" + inst + "\" -Confirm:$false -ErrorAction Stop; "
-                    + "Start-Sleep -Milliseconds 900; Enable-PnpDevice -InstanceId \"" + inst + "\" -Confirm:$false -ErrorAction Stop";
+            case "disable" -> inner = "Disable-PnpDevice -InstanceId '" + safeInst + "' -Confirm:$false -ErrorAction Stop";
+            case "enable" -> inner = "Enable-PnpDevice -InstanceId '" + safeInst + "' -Confirm:$false -ErrorAction Stop";
+            case "restart" -> inner = "Disable-PnpDevice -InstanceId '" + safeInst + "' -Confirm:$false -ErrorAction Stop; "
+                    + "Start-Sleep -Milliseconds 900; Enable-PnpDevice -InstanceId '" + safeInst + "' -Confirm:$false -ErrorAction Stop";
             default -> {
                 sendInputAck("device_set", false, "geçersiz eylem: " + action);
                 return;
@@ -1810,25 +2028,67 @@ if (hardened) {
         }
     }
 
-    /** ffmpeg ile tek JPEG kare alır (dshow: video=cameraFriendlyName). */
+    private void handleCamPhoto(Map<String, String> m) {
+        if (!requireControl("cam_photo")) return;
+        String name = Msg.get(m, "name", "");
+        new Thread(() -> {
+            try {
+                String jpeg = cameraFrame(name);
+                if (jpeg == null || jpeg.isEmpty()) {
+                    sendApp(Msg.object("type", "cam_photo_r", "from", "agent", "to", "panel",
+                            "ok", false, "error", "Fotoğraf çekilemedi (kamera meşgul veya erişilemedi)"));
+                } else {
+                    sendApp(Msg.object("type", "cam_photo_r", "from", "agent", "to", "panel",
+                            "ok", true, "name", name, "data", jpeg));
+                }
+            } catch (Exception e) {
+                sendApp(Msg.object("type", "cam_photo_r", "from", "agent", "to", "panel",
+                        "ok", false, "error", String.valueOf(e)));
+            }
+        }, "pfhae-camphoto").start();
+    }
+
+    /** ffmpeg veya PowerShell ile tek JPEG kamera karesi alır. */
     private String cameraFrame(String name) {
         try {
             String dev = (name == null || name.isEmpty()) ? firstCameraName() : name;
             if (dev.isEmpty()) return "";
-            ProcessBuilder pb = new ProcessBuilder("ffmpeg", "-hide_banner", "-loglevel", "error",
-                    "-f", "dshow", "-framerate", "15", "-i", "video=" + dev,
-                    "-frames:v", "1", "-f", "image2pipe", "-vcodec", "mjpeg", "pipe:1");
-            pb.redirectErrorStream(false);
-            Process p = pb.start();
-            ByteArrayOutputStream bos = new ByteArrayOutputStream();
-            try (InputStream in = p.getInputStream()) {
-                byte[] buf = new byte[16384];
-                int n;
-                while ((n = in.read(buf)) > 0) bos.write(buf, 0, n);
+            // 1) ffmpeg varsa doğrudan dshow ile hızlı al
+            try {
+                ProcessBuilder pb = new ProcessBuilder("ffmpeg", "-hide_banner", "-loglevel", "error",
+                        "-f", "dshow", "-framerate", "15", "-i", "video=" + dev,
+                        "-frames:v", "1", "-f", "image2pipe", "-vcodec", "mjpeg", "pipe:1");
+                pb.redirectErrorStream(false);
+                Process p = pb.start();
+                ByteArrayOutputStream bos = new ByteArrayOutputStream();
+                try (InputStream in = p.getInputStream()) {
+                    byte[] buf = new byte[16384];
+                    int n;
+                    while ((n = in.read(buf)) > 0) bos.write(buf, 0, n);
+                }
+                p.waitFor();
+                byte[] bytes = bos.toByteArray();
+                if (bytes.length > 0) return Base64.getEncoder().encodeToString(bytes);
+            } catch (Exception ignored) {
             }
-            p.waitFor();
-            byte[] bytes = bos.toByteArray();
-            return bytes.length == 0 ? "" : Base64.getEncoder().encodeToString(bytes);
+
+            // 2) ffmpeg yoksa Windows MediaCapture / PowerShell DirectShow fallback
+            Path tmp = Files.createTempFile("pfhae_cam_", ".jpg");
+            String tmpPath = tmp.toAbsolutePath().toString().replace("\\", "/");
+            String psScript = "$c = [Windows.Media.Capture.MediaCapture]::new();"
+                    + "try { $s = [Windows.Media.Capture.MediaCaptureInitializationSettings]::new();"
+                    + "$async = $c.InitializeAsync($s); $async.AsTask().Wait();"
+                    + "$f = [Windows.Storage.StorageFile]::GetFileFromPathAsync('" + tmpPath + "').AsTask().Result;"
+                    + "$c.CapturePhotoToStorageFileAsync([Windows.Media.MediaProperties.ImageEncodingProperties]::CreateJpeg(), $f).AsTask().Wait();"
+                    + "} catch {} finally { $c.Dispose(); }";
+            ps(psScript);
+            if (Files.exists(tmp) && Files.size(tmp) > 0) {
+                byte[] b = Files.readAllBytes(tmp);
+                try { Files.deleteIfExists(tmp); } catch (Exception ignored) {}
+                return Base64.getEncoder().encodeToString(b);
+            }
+            try { Files.deleteIfExists(tmp); } catch (Exception ignored) {}
+            return "";
         } catch (Exception e) {
             return "";
         }
@@ -1847,8 +2107,10 @@ if (hardened) {
     // ---------- powershell/yardımcılar ----------
 
     private String ps(String script) throws Exception {
+        byte[] bytes = script.getBytes(StandardCharsets.UTF_16LE);
+        String b64 = Base64.getEncoder().encodeToString(bytes);
         ProcessBuilder pb = new ProcessBuilder("powershell", "-NoProfile", "-ExecutionPolicy", "Bypass",
-                "-Command", script);
+                "-EncodedCommand", b64);
         pb.redirectErrorStream(true);
         Process p = pb.start();
         String out = readAll(p.getInputStream());
@@ -1934,6 +2196,31 @@ if (hardened) {
         return installDir().resolve("sandbox");
     }
 
+    /** Kalıcı agent kimliği: install dizinindeki agent.id dosyasından okur; yoksa
+     *  üretip saklar. Böylece aynı makinede kullanıcı değişse, işlem yeniden
+     *  başlasa (watchdog/kapat-aç) bile agent AYNI kimlikle kaydolur — panel ve
+     *  sunucu onu yeni/başka bir agent sanmaz. */
+    private static String persistentId() {
+        try {
+            Path dir = installDir();
+            Files.createDirectories(dir);
+            Path idFile = dir.resolve("agent.id");
+            if (Files.exists(idFile)) {
+                String existing = Files.readString(idFile, StandardCharsets.UTF_8).trim();
+                if (!existing.isEmpty() && !existing.contains(" ")) return existing;
+            }
+            String newId = "A" + Long.toHexString(System.nanoTime()) + Integer.toHexString(
+                    new SecureRandom().nextInt(0xFFFFFF));
+            Files.writeString(idFile, newId, StandardCharsets.UTF_8);
+            return newId;
+        } catch (Exception e) {
+            // Dosya yazılamazsa bile benzersiz ama kalıbı aynı makinede kararlı
+            // olmayan yedek: zaman damgası + hostname. (Nadiren; normalde AppData'dır.)
+            return "A" + Long.toHexString(System.currentTimeMillis())
+                    + Integer.toHexString(hostName().hashCode() & 0xFFFFF);
+        }
+    }
+
     /** Jar/exe yanındaki agent.json yapılandırmasını okur ("ws", "pass").
      *  Sırayla denenir: install dizini → yan-dosya (sidecar) → jar içine gömülü. */
     private static Map<String, String> readSidecarConfig() {
@@ -1984,7 +2271,7 @@ if (hardened) {
             System.exit(0);
         }
         String url = null;
-        String id = "T1";
+        String id = null;   // null => kalıcı (install dizininden) kimlik kullanılır
         boolean autoApprove = false;
         String passPlain = null;
         String passEncoded = null;

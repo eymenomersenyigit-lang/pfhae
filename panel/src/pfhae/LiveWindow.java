@@ -18,6 +18,8 @@ private final PanelMain app;
     private final LiveView view = new LiveView();
     private final JComboBox<String> monitorBox = new JComboBox<>();
     private final JToggleButton audioBtn = new JToggleButton("Ses: Kapalı");
+    private final JComboBox<String> audioSrc = new JComboBox<>(new String[]{"Mikrofon", "Hoparlör"});
+    private volatile String audioSource = "mic";
     private final JToggleButton fitBtn = new JToggleButton("Sığdır: Açık", true);
     private final JToggleButton fullBtn = new JToggleButton("Tam Ekran");
     private final JComboBox<String> fpsBox = new JComboBox<>(new String[]{"15", "24", "30", "60"});
@@ -37,12 +39,19 @@ private final PanelMain app;
                 app.stopLive();
             }
         });
+        getContentPane().setBackground(new Color(11, 19, 34));
         setLayout(new BorderLayout());
 
         JToolBar bar = new JToolBar();
         bar.setFloatable(false);
-        bar.add(new JLabel(" Monitör: "));
+        bar.setOpaque(true);
+        bar.setBackground(new Color(14, 23, 38));
+
+        JLabel monLbl = new JLabel(" Monitör: ");
+        monLbl.setForeground(new Color(215, 225, 240));
+        bar.add(monLbl);
         monitorBox.setMaximumSize(new Dimension(240, 28));
+        PanelUI.styleGlassInput(monitorBox);
         monitorBox.addActionListener(e -> {
             Object sel = monitorBox.getSelectedItem();
             if (sel != null && !sel.toString().isEmpty()) {
@@ -51,24 +60,49 @@ private final PanelMain app;
         });
         bar.add(monitorBox);
         bar.addSeparator();
-        audioBtn.addActionListener(e -> app.audioToggle(audioBtn.isSelected()));
+
+        PanelUI.styleAero(audioBtn);
+        audioBtn.addActionListener(e -> {
+            if (audioBtn.isSelected()) {
+                audioSource = "Hoparlör".equals(audioSrc.getSelectedItem()) ? "speaker" : "mic";
+            }
+            app.audioToggle(audioBtn.isSelected(), audioSource);
+        });
         bar.add(audioBtn);
+        audioSrc.setMaximumSize(new Dimension(110, 26));
+        PanelUI.styleGlassInput(audioSrc);
+        bar.add(audioSrc);
         bar.addSeparator();
+
+        PanelUI.styleAero(fitBtn);
         fitBtn.addActionListener(e -> { view.setFitScale(fitBtn.isSelected()); });
         bar.add(fitBtn);
+        PanelUI.styleAero(fullBtn);
         fullBtn.addActionListener(e -> toggleFullscreen());
         bar.add(fullBtn);
         bar.addSeparator();
-        bar.add(new JLabel(" fps:"));
+
+        JLabel fpsLbl = new JLabel(" fps:");
+        fpsLbl.setForeground(new Color(215, 225, 240));
+        bar.add(fpsLbl);
+        PanelUI.styleGlassInput(fpsBox);
         fpsBox.addActionListener(e -> applyAdjust());
         bar.add(fpsBox);
-        bar.add(new JLabel(" kalite:"));
+
+        JLabel qualLbl = new JLabel(" kalite:");
+        qualLbl.setForeground(new Color(215, 225, 240));
+        bar.add(qualLbl);
+        PanelUI.styleGlassInput(qualBox);
         qualBox.addActionListener(e -> applyAdjust());
         bar.add(qualBox);
         add(bar, BorderLayout.NORTH);
 
+        view.setBackground(new Color(6, 10, 18));
         add(view, BorderLayout.CENTER);
-        status.setBorder(BorderFactory.createEmptyBorder(2, 6, 2, 6));
+        status.setOpaque(true);
+        status.setBackground(new Color(11, 19, 34));
+        status.setForeground(new Color(180, 210, 245));
+        status.setBorder(BorderFactory.createEmptyBorder(3, 6, 3, 6));
         add(status, BorderLayout.SOUTH);
         setSize(980, 620);
         setLocationRelativeTo(null);
@@ -77,23 +111,37 @@ private final PanelMain app;
         view.setFocusable(true);
         view.addMouseListener(new MouseAdapter() {
             public void mousePressed(MouseEvent e) {
-                app.mouseMove(mapX(e.getX()), mapY(e.getY()));
-                if (SwingUtilities.isRightMouseButton(e)) app.mouseClick("right", false);
-                else if (SwingUtilities.isMiddleMouseButton(e)) app.mouseClick("middle", false);
-                else app.mouseClick("left", false);
+                view.requestFocusInWindow();
+                int mx = mapX(e.getX());
+                int my = mapY(e.getY());
+                app.mouseMove(mx, my);
+                String btn = SwingUtilities.isRightMouseButton(e) ? "right"
+                        : SwingUtilities.isMiddleMouseButton(e) ? "middle" : "left";
+                app.mousePress(btn);   // basılı tut (sürükleme için)
+            }
+            public void mouseReleased(MouseEvent e) {
+                int mx = mapX(e.getX());
+                int my = mapY(e.getY());
+                app.mouseMove(mx, my);
+                String btn = SwingUtilities.isRightMouseButton(e) ? "right"
+                        : SwingUtilities.isMiddleMouseButton(e) ? "middle" : "left";
+                app.mouseRelease(btn); // bırak
             }
         });
         view.addMouseMotionListener(new MouseAdapter() {
             public void mouseDragged(MouseEvent e) {
-                app.mouseMove(mapX(e.getX()), mapY(e.getY()));
+                // sürüklerken karşı cihazda fareyi birebir taşı
+                int mx = mapX(e.getX());
+                int my = mapY(e.getY());
+                app.mouseMove(mx, my);
             }
 
-            // gezinirken de karşı cihazın faresini senkronla (akıcı, gecikmeli)
+            // gezinirken de karşı cihazın faresini senkronla (akıcı)
             public void mouseMoved(MouseEvent e) {
                 long x = mapX(e.getX());
                 long y = mapY(e.getY());
                 long now = System.currentTimeMillis();
-                if (now - hoverMs >= 35 && (x != hoverX || y != hoverY)) {
+                if (now - hoverMs >= 30 && (x != hoverX || y != hoverY)) {
                     hoverMs = now;
                     hoverX = x;
                     hoverY = y;
@@ -106,7 +154,9 @@ private final PanelMain app;
         view.addKeyListener(new KeyAdapter() {
             public void keyTyped(KeyEvent e) {
                 char c = e.getKeyChar();
-                if (c != KeyEvent.CHAR_UNDEFINED && !e.isControlDown() && !e.isAltDown()) {
+                // Gerçek yazılabilir karakterler (Türkçe ç, ğ, ı, ö, ş, ü ve tüm Unicode karakterler)
+                if (c != KeyEvent.CHAR_UNDEFINED && !e.isControlDown() && !e.isAltDown()
+                        && c != '\n' && c != '\t' && c != '\b' && c != '\r') {
                     app.keyType(String.valueOf(c));
                 }
             }
@@ -130,8 +180,19 @@ private final PanelMain app;
         return (int) ((long) (my - r.y) * screenH / r.height);
     }
 
-    public void showFrame(BufferedImage img, int sw, int sh, boolean blank, boolean headless) {
-        showFrame(img, sw, sh, blank, headless, -1, -1);
+    private volatile boolean serverThrottled = false;
+    private volatile String serverLoadInfo = "";
+
+    public void setServerThrottled(boolean throttled, String loadInfo) {
+        this.serverThrottled = throttled;
+        this.serverLoadInfo = loadInfo == null ? "" : loadInfo;
+        SwingUtilities.invokeLater(() -> {
+            if (throttled) {
+                status.setForeground(new Color(220, 80, 0));
+            } else {
+                status.setForeground(Color.DARK_GRAY);
+            }
+        });
     }
 
     public void showFrame(BufferedImage img, int sw, int sh, boolean blank, boolean headless, int mx, int my) {
@@ -141,8 +202,9 @@ private final PanelMain app;
         long now = System.currentTimeMillis();
         long dt = lastFrameTs == 0 ? 0 : now - lastFrameTs;
         lastFrameTs = now;
-        status.setText(String.format("  %dx%d  ·  kare süresi %d ms%s",
-                sw, sh, dt, blank ? "  [BOŞ]" : ""));
+        String throttleStr = serverThrottled ? "  ·  [Sunucu: ZORLANIYORUM (" + serverLoadInfo + ") — Kısma Aktif]" : "";
+        status.setText(String.format("  %dx%d  ·  kare süresi %d ms%s%s",
+                sw, sh, dt, blank ? "  [BOŞ]" : "", throttleStr));
     }
 
     /** Agent'ın monitör listesini toolbar'a doldurur ("0|Ekran 1 — 1920x1080"). */

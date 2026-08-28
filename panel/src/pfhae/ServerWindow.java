@@ -37,33 +37,63 @@ public final class ServerWindow extends JFrame {
     public ServerWindow(PanelMain app) {
         super("Sunucu");
         this.app = app;
+        getContentPane().setBackground(new Color(11, 19, 34));
         setLayout(new BorderLayout(6, 6));
 
         JPanel top = new JPanel(new BorderLayout(8, 4));
+        top.setOpaque(true);
+        top.setBackground(new Color(11, 19, 34));
         statLabel.setFont(statLabel.getFont().deriveFont(Font.BOLD, 13f));
+        statLabel.setForeground(new Color(220, 235, 255));
+        statLabel.setBorder(BorderFactory.createEmptyBorder(4, 6, 2, 6));
         top.add(statLabel, BorderLayout.NORTH);
 
         JPanel btns = new JPanel(new FlowLayout(FlowLayout.LEFT));
+        btns.setOpaque(true);
+        btns.setBackground(new Color(11, 19, 34));
         JButton refresh = new JButton("Yenile");
-        refresh.addActionListener(e -> app.requestServerInfo());
         JButton create = new JButton("Yeni Sunucu Oluştur");
-        create.addActionListener(e -> createServerDialog());
         JButton exp = new JButton("Yapılandırma Dışa Aktar");
-        exp.addActionListener(e -> exportConfig());
         JButton imp = new JButton("Yapılandırma İçe Aktar");
-        imp.addActionListener(e -> importConfig());
         JButton clear = new JButton("Günlüğü Temizle");
+
+        PanelUI.styleAero(refresh);
+        PanelUI.styleAero(create);
+        PanelUI.styleAero(exp);
+        PanelUI.styleAero(imp);
+        PanelUI.styleAero(clear);
+
+        refresh.addActionListener(e -> app.requestServerInfo());
+        create.addActionListener(e -> createServerDialog());
+        exp.addActionListener(e -> exportConfig());
+        imp.addActionListener(e -> importConfig());
         clear.addActionListener(e -> SwingUtilities.invokeLater(() -> logArea.setText("")));
+
         btns.add(refresh); btns.add(create); btns.add(exp); btns.add(imp); btns.add(clear);
         top.add(btns, BorderLayout.SOUTH);
         add(top, BorderLayout.NORTH);
 
+        sessTable.setOpaque(true);
+        sessTable.setBackground(new Color(10, 18, 30));
+        sessTable.setForeground(new Color(230, 242, 255));
+        sessTable.getTableHeader().setOpaque(true);
+        sessTable.getTableHeader().setBackground(new Color(14, 24, 40));
+        sessTable.getTableHeader().setForeground(new Color(210, 230, 255));
+        sessTable.getTableHeader().setBorder(BorderFactory.createMatteBorder(0, 0, 1, 0, new Color(0, 140, 240, 80)));
         sessTable.setFillsViewportHeight(true);
-        add(new JScrollPane(sessTable), BorderLayout.WEST);
+        JScrollPane sessScroll = new JScrollPane(sessTable);
+        PanelUI.makeGlassScroll(sessScroll);
+        add(sessScroll, BorderLayout.WEST);
 
         logArea.setEditable(false);
+        logArea.setOpaque(true);
+        logArea.setBackground(new Color(10, 18, 30));
+        logArea.setForeground(new Color(230, 242, 255));
+        logArea.setCaretColor(Color.WHITE);
         logArea.setFont(new Font(Font.MONOSPACED, Font.PLAIN, 11));
-        add(new JScrollPane(logArea), BorderLayout.CENTER);
+        JScrollPane logScroll = new JScrollPane(logArea);
+        PanelUI.makeGlassScroll(logScroll);
+        add(logScroll, BorderLayout.CENTER);
 
         addWindowListener(new WindowAdapter() {
             @Override public void windowClosing(WindowEvent e) { dispose(); }
@@ -85,8 +115,12 @@ public final class ServerWindow extends JFrame {
             String tls = "1".equals(fields.getOrDefault("tls", "0")) ? "wss" : "ws";
             String uptime = fields.getOrDefault("uptime", "?");
             String sessions = fields.getOrDefault("sessions", "");
-            statLabel.setText(String.format("%s  [%s://...:%s]  çalışma:%ss  oturum:%d",
-                    name, tls, port, uptime, sessions.isEmpty() ? 0 : sessions.split(";").length));
+            String load = fields.getOrDefault("load", "");
+            String th = fields.getOrDefault("throttled", "0");
+            statLabel.setText(String.format("%s  [%s://...:%s]  çalışma:%ss  oturum:%d  yük:%s%%%s",
+                    name, tls, port, uptime, sessions.isEmpty() ? 0 : sessions.split(";").length,
+                    load.isEmpty() ? "?" : (int) (Double.parseDouble(load) * 100),
+                    "1".equals(th) ? "  ⚠ KISMA AKTİF" : ""));
             refreshSessions(sessions);
             String ev = fields.get("event");
             if (ev != null && !ev.isEmpty()) appendLog("✦ " + ev);

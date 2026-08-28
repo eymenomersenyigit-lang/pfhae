@@ -1,8 +1,13 @@
 # PFHAE — Deneysel Erişim Sistemi
 
-> **UYARI**: Bu proje YALNIZCA `g.g.a` (geliştiriyoruz.com güvenli alanı) kapalı test ortamında,
-> karşılıklı onay veya şifre doğrulaması şartıyla çalışan deneysel bir erişim sistemidir.
-> **RAT değildir.** Gerçek bir hack/zarar amacı taşımaz. Yetkiler, onay/şifre doğrulanmadan devreye girmez.
+> **UYARI**: Bu proje YALNIZCA açık kaynaklı, izinli uzaktan yönetim, teknik destek ve eğitim/test ortamında,
+> karşılıklı onay veya şifre doğrulaması şartıyla çalışan bir uzaktan yönetim sistemidir.
+> **Zararlı yazılım (RAT) veya casus yazılım değildir.** Yetkiler, kullanıcı onayı ve şifre doğrulanmadan devreye girmez.
+>
+> ⚖️ **YASAL UYARI VE DAVA BİLDİRİMİ (LEGAL DISCLAIMER)**:
+> Bu yazılımın izinsiz, gizli veya kötü niyetli amaçlarla (izinsiz kamera/mikrofon kaydı, casusluk, yetkisiz sisteme sızma vb.) kullanılması kesinlikle yasaktır ve suç teşkil eder.
+> **Yazılımı zararlı ve izinsiz kullanan şahıslara karşı HUKUKİ DAVA VE CEZAİ SORUŞTURMA AÇILABİLİR.**
+> Geliştiriciler, kullanıcıların kötü niyetli ve yetkisiz eylemlerinden hiçbir şekilde sorumlu tutulamaz; tüm yasal sorumluluk kullanan kişiye aittir.
 
 ## Yapı
 

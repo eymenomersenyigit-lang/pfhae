@@ -24,24 +24,39 @@ public final class CameraWindow extends JFrame {
         super("PFHAE Uzak Kamera");
         this.app = app;
         setDefaultCloseOperation(JFrame.DISPOSE_ON_CLOSE);
+        getContentPane().setBackground(new Color(11, 19, 34));
         setLayout(new BorderLayout(6, 6));
 
         JPanel bar = new JPanel(new FlowLayout(FlowLayout.LEFT));
-        bar.add(new JLabel("Kamera:"));
+        bar.setOpaque(true);
+        bar.setBackground(new Color(11, 19, 34));
+        JLabel camLbl = new JLabel("Kamera:");
+        camLbl.setForeground(new Color(215, 225, 240));
+        bar.add(camLbl);
         camBox.setPreferredSize(new Dimension(300, 26));
+        PanelUI.styleGlassInput(camBox);
         bar.add(camBox);
         JButton listBtn = new JButton("Listele");
+        PanelUI.styleAero(listBtn);
         listBtn.addActionListener(e -> app.requestCamList());
         bar.add(listBtn);
+        PanelUI.styleAero(startBtn);
         startBtn.addActionListener(e -> toggle());
         bar.add(startBtn);
+        JButton photoBtn = new JButton("Fotoğraf Çek");
+        PanelUI.styleAero(photoBtn);
+        photoBtn.addActionListener(e -> {
+            Object sel = camBox.getSelectedItem();
+            app.requestCamPhoto(sel == null ? "" : sel.toString());
+        });
+        bar.add(photoBtn);
         add(bar, BorderLayout.NORTH);
 
         view.setPreferredSize(new Dimension(560, 380));
-        view.setBorder(BorderFactory.createLineBorder(Color.DARK_GRAY));
+        view.setBorder(BorderFactory.createLineBorder(new Color(0, 140, 240, 80)));
         view.setOpaque(true);
-        view.setBackground(Color.BLACK);
-        view.setForeground(Color.GRAY);
+        view.setBackground(new Color(6, 10, 18));
+        view.setForeground(new Color(160, 190, 225));
         add(view, BorderLayout.CENTER);
 
         addWindowListener(new WindowAdapter() {

@@ -30,25 +30,35 @@ public final class TerminalTab extends JPanel {
     public TerminalTab(PanelMain app) {
         this.app = app;
         setLayout(new BorderLayout(4, 4));
+        setOpaque(false);
         setBorder(BorderFactory.createEmptyBorder(4, 4, 4, 4));
 
         // --- üst satır ---
         JPanel topRow = new JPanel(new FlowLayout(FlowLayout.LEFT, 6, 2));
+        topRow.setOpaque(false);
         shellBox = new JComboBox<>(new String[]{"cmd", "powershell"});
         shellBox.setToolTipText("Kabuk türü seç");
+        PanelUI.styleGlassInput(shellBox);
         adminBox = new JCheckBox("Yönetici");
+        adminBox.setOpaque(false);
+        adminBox.setForeground(new Color(220, 235, 255));
         adminBox.setToolTipText("Yönetici olarak aç (agent yöneticiyse)");
         openBtn = new JButton("Yeni Oturum");
         openBtn.setToolTipText("Yeni terminal oturumu aç");
+        PanelUI.styleAero(openBtn);
         closeAllBtn = new JButton("Tümünü Kapat");
         closeAllBtn.setToolTipText("Tüm oturumları kapat");
         closeAllBtn.setEnabled(false);
+        PanelUI.styleAero(closeAllBtn);
         infoLabel = new JLabel("Kapalı");
+        infoLabel.setForeground(new Color(210, 230, 255));
 
         openBtn.addActionListener(e -> openSession());
         closeAllBtn.addActionListener(e -> closeAll());
 
-        topRow.add(new JLabel("Kabuk:"));
+        JLabel shellLbl = new JLabel("Kabuk:");
+        shellLbl.setForeground(new Color(215, 225, 240));
+        topRow.add(shellLbl);
         topRow.add(shellBox);
         topRow.add(adminBox);
         topRow.add(openBtn);
@@ -59,6 +69,7 @@ public final class TerminalTab extends JPanel {
 
         // --- oturum sekmeleri ---
         sessionTabs = new JTabbedPane(JTabbedPane.TOP);
+        sessionTabs.setOpaque(false);
         sessionTabs.setTabLayoutPolicy(JTabbedPane.SCROLL_TAB_LAYOUT);
         sessionTabs.setTabPlacement(JTabbedPane.TOP);
         add(sessionTabs, BorderLayout.CENTER);
@@ -215,6 +226,7 @@ public final class TerminalTab extends JPanel {
 
         SessionPane(String id, String shell, boolean admin, PanelMain app) {
             super(new BorderLayout(2, 2));
+            setOpaque(false);
             this.id = id;
             this.shell = shell;
             this.admin = admin;
@@ -222,30 +234,38 @@ public final class TerminalTab extends JPanel {
 
             // --- üst: durum ---
             statusLabel = new JLabel("Bağlanıyor...");
+            statusLabel.setForeground(new Color(210, 230, 255));
             statusLabel.setBorder(BorderFactory.createEmptyBorder(2, 6, 2, 6));
             add(statusLabel, BorderLayout.NORTH);
 
             // --- orta: çıktı ---
             outputPane = new JTextPane();
             outputPane.setEditable(false);
+            outputPane.setOpaque(true);
             outputPane.setFont(new Font(Font.MONOSPACED, Font.PLAIN, 13));
-            outputPane.setBackground(new Color(24, 24, 24));
+            outputPane.setBackground(new Color(10, 18, 30));
+            outputPane.setForeground(new Color(220, 235, 255));
+            outputPane.setCaretColor(Color.WHITE);
             outputDoc = outputPane.getStyledDocument();
-            stdoutStyle = makeStyle(new Color(204, 204, 204), false);
-            stderrStyle = makeStyle(new Color(255, 80, 80), false);
-            systemStyle = makeStyle(new Color(80, 170, 255), false);
-            cmdStyle = makeStyle(new Color(0, 220, 0), true);
+            stdoutStyle = makeStyle(new Color(220, 235, 255), false);
+            stderrStyle = makeStyle(new Color(255, 90, 90), false);
+            systemStyle = makeStyle(new Color(100, 190, 255), false);
+            cmdStyle = makeStyle(new Color(50, 235, 120), true);
             JScrollPane scroll = new JScrollPane(outputPane);
+            PanelUI.makeGlassScroll(scroll);
             add(scroll, BorderLayout.CENTER);
 
             // --- alt: giriş ---
             JPanel bottom = new JPanel(new BorderLayout(4, 0));
+            bottom.setOpaque(false);
             bottom.setBorder(BorderFactory.createEmptyBorder(2, 0, 2, 0));
             inputField = new JTextField();
             inputField.setFont(new Font(Font.MONOSPACED, Font.PLAIN, 13));
             inputField.setEnabled(false);
+            PanelUI.styleGlassInput(inputField);
             sendBtn = new JButton("Gönder");
             sendBtn.setEnabled(false);
+            PanelUI.styleAero(sendBtn);
             inputField.addActionListener(e -> sendInput());
             sendBtn.addActionListener(e -> sendInput());
             bottom.add(inputField, BorderLayout.CENTER);
